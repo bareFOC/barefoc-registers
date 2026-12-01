@@ -1,0 +1,8 @@
+[package]
+name = "barefoc-registers"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Canonical #![no_std] 512-byte control-table register map and enums for BareFOC"
+
+[dependencies]
