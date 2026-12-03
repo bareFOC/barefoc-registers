@@ -395,8 +395,9 @@ pub const fn reg_sensor_bus_addr(slot: usize) -> Option<usize> {
 pub const REG_SECONDARY_ID: usize = 0xE1;
 // 0xE0 and 0xE2 are `(reserved)` in the control-table memory map; 0xE2 formerly
 // exposed the removed `TopologyPreset` register and is intentionally unexposed.
-/// Kinematics coupling bitmask (`u8`, R/W, default `0x00`): bit 0 couples motors
-/// `(0, 1)`, bit 1 couples `(2, 3)`, and bit 2 couples `(1, 2)` as 2-DOF joints.
+/// Kinematics coupling bitmask (`u8`, R/W, default `0x00`):
+/// `0x01` `(0,1)`, `0x02` `(2,3)`, `0x04` `(1,2)`, `0x08` `(0,2)`,
+/// `0x10` `(0,3)`, `0x20` `(1,3)` as 2-DOF joints.
 pub const REG_COUPLING_MASK: usize = 0xE3;
 pub const REG_HOMING_OFFSET: usize = 0xE4;
 pub const REG_CURRENT_LIMIT: usize = 0xE8;
