@@ -152,6 +152,7 @@ pub const SENSOR_TYPE_MA730: u8 = 8;
 pub const SENSOR_TYPE_GENERIC_SSI: u8 = 9;
 pub const SENSOR_TYPE_QEI: u8 = 10;
 pub const SENSOR_TYPE_HALL: u8 = 11;
+pub const SENSOR_TYPE_SENSORLESS_BEMF: u8 = 12;
 
 /// Physical transport / interface class for a [`SensorType`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -170,6 +171,8 @@ pub enum SensorTransport {
     Qei,
     /// 3-phase Hall-effect GPIO inputs.
     Hall,
+    /// Sensorless Back-EMF (BEMF) ADC divider sensing.
+    SensorlessBemf,
 }
 
 impl SensorTransport {
@@ -230,6 +233,8 @@ pub enum SensorType {
     Qei = SENSOR_TYPE_QEI,
     /// 3-phase Hall-effect sensors (GPIO pins).
     Hall = SENSOR_TYPE_HALL,
+    /// Sensorless 6-step BEMF zero-crossing + sine slow-start.
+    SensorlessBemf = SENSOR_TYPE_SENSORLESS_BEMF,
 }
 
 impl SensorType {
@@ -247,6 +252,7 @@ impl SensorType {
         Self::GenericSsi,
         Self::Qei,
         Self::Hall,
+        Self::SensorlessBemf,
     ];
 
     /// Capability bitmask bit (`1 << (self as u8)`) for `Sensor{i}SupportedMask`.
@@ -266,6 +272,7 @@ impl SensorType {
             Self::As5047p | Self::As5048a | Self::Ma730 => SensorTransport::Spi,
             Self::Qei => SensorTransport::Qei,
             Self::Hall => SensorTransport::Hall,
+            Self::SensorlessBemf => SensorTransport::SensorlessBemf,
         }
     }
 
@@ -300,6 +307,7 @@ impl SensorType {
             Self::GenericSsi => "generic_ssi",
             Self::Qei => "qei",
             Self::Hall => "hall",
+            Self::SensorlessBemf => "sensorless_bemf",
         }
     }
 
@@ -339,6 +347,11 @@ impl SensorType {
             Some(Self::Qei)
         } else if t.eq_ignore_ascii_case("hall") {
             Some(Self::Hall)
+        } else if t.eq_ignore_ascii_case("sensorless_bemf")
+            || t.eq_ignore_ascii_case("sensorless-bemf")
+            || t.eq_ignore_ascii_case("bemf")
+        {
+            Some(Self::SensorlessBemf)
         } else {
             None
         }
@@ -362,6 +375,7 @@ impl TryFrom<u8> for SensorType {
             SENSOR_TYPE_GENERIC_SSI => Ok(Self::GenericSsi),
             SENSOR_TYPE_QEI => Ok(Self::Qei),
             SENSOR_TYPE_HALL => Ok(Self::Hall),
+            SENSOR_TYPE_SENSORLESS_BEMF => Ok(Self::SensorlessBemf),
             other => Err(other),
         }
     }
