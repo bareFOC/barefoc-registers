@@ -153,6 +153,8 @@ pub const SENSOR_TYPE_GENERIC_SSI: u8 = 9;
 pub const SENSOR_TYPE_QEI: u8 = 10;
 pub const SENSOR_TYPE_HALL: u8 = 11;
 pub const SENSOR_TYPE_SENSORLESS_BEMF: u8 = 12;
+pub const SENSOR_TYPE_SENSORLESS_ORTEGA: u8 = 13;
+pub const SENSOR_TYPE_SENSORLESS_HFI: u8 = 14;
 
 /// Physical transport / interface class for a [`SensorType`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -173,6 +175,8 @@ pub enum SensorTransport {
     Hall,
     /// Sensorless Back-EMF (BEMF) ADC divider sensing.
     SensorlessBemf,
+    /// Sensorless sinusoidal FOC (`OrtegaFluxFoc` / `HybridHfiFoc`) via low-side CSA ADC.
+    SensorlessFoc,
 }
 
 impl SensorTransport {
@@ -235,6 +239,10 @@ pub enum SensorType {
     Hall = SENSOR_TYPE_HALL,
     /// Sensorless 6-step BEMF zero-crossing + sine slow-start.
     SensorlessBemf = SENSOR_TYPE_SENSORLESS_BEMF,
+    /// Sensorless sinusoidal FOC via Active-Flux Ortega observer (Option B1).
+    SensorlessOrtega = SENSOR_TYPE_SENSORLESS_ORTEGA,
+    /// Sensorless sinusoidal FOC via V0-synced HFI + Ortega handover (Option B2).
+    SensorlessHfi = SENSOR_TYPE_SENSORLESS_HFI,
 }
 
 impl SensorType {
@@ -253,6 +261,8 @@ impl SensorType {
         Self::Qei,
         Self::Hall,
         Self::SensorlessBemf,
+        Self::SensorlessOrtega,
+        Self::SensorlessHfi,
     ];
 
     /// Capability bitmask bit (`1 << (self as u8)`) for `Sensor{i}SupportedMask`.
@@ -273,6 +283,7 @@ impl SensorType {
             Self::Qei => SensorTransport::Qei,
             Self::Hall => SensorTransport::Hall,
             Self::SensorlessBemf => SensorTransport::SensorlessBemf,
+            Self::SensorlessOrtega | Self::SensorlessHfi => SensorTransport::SensorlessFoc,
         }
     }
 
@@ -308,6 +319,8 @@ impl SensorType {
             Self::Qei => "qei",
             Self::Hall => "hall",
             Self::SensorlessBemf => "sensorless_bemf",
+            Self::SensorlessOrtega => "sensorless_ortega",
+            Self::SensorlessHfi => "sensorless_hfi",
         }
     }
 
@@ -352,6 +365,16 @@ impl SensorType {
             || t.eq_ignore_ascii_case("bemf")
         {
             Some(Self::SensorlessBemf)
+        } else if t.eq_ignore_ascii_case("sensorless_ortega")
+            || t.eq_ignore_ascii_case("sensorless-ortega")
+            || t.eq_ignore_ascii_case("ortega")
+        {
+            Some(Self::SensorlessOrtega)
+        } else if t.eq_ignore_ascii_case("sensorless_hfi")
+            || t.eq_ignore_ascii_case("sensorless-hfi")
+            || t.eq_ignore_ascii_case("hfi")
+        {
+            Some(Self::SensorlessHfi)
         } else {
             None
         }
@@ -376,6 +399,8 @@ impl TryFrom<u8> for SensorType {
             SENSOR_TYPE_QEI => Ok(Self::Qei),
             SENSOR_TYPE_HALL => Ok(Self::Hall),
             SENSOR_TYPE_SENSORLESS_BEMF => Ok(Self::SensorlessBemf),
+            SENSOR_TYPE_SENSORLESS_ORTEGA => Ok(Self::SensorlessOrtega),
+            SENSOR_TYPE_SENSORLESS_HFI => Ok(Self::SensorlessHfi),
             other => Err(other),
         }
     }
