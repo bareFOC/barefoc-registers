@@ -653,7 +653,58 @@ pub const REG_ADRC_JOINT0_BASE: usize = 0x268;
 /// Byte stride of one joint's ADRC gain block.
 pub const REG_ADRC_JOINT_STRIDE: usize = 16;
 /// Exclusive end of the extended ADRC register space (`0x2A8`).
-pub const CONTROL_TABLE_EXTENDED_SIZE: usize = 0x2A8;
+pub const CONTROL_TABLE_ADRC_END: usize = 0x2A8;
+
+// ---------------------------------------------------------------------------
+// Raw diagnostic telemetry for the automated HIL harness
+// (automated-hil-test-harness)
+// ---------------------------------------------------------------------------
+//
+// Read-only diagnostics published by the firmware runner on every control
+// tick. Following the `Driver{i}CapableMotorMask`/ADRC precedent these
+// registers live in the extended MultiBus space beyond the 512-byte table,
+// immediately after the ADRC block (`0x2A8`). No existing register is
+// renumbered (the legacy in-table `REG_LOOP_TIME_US` at `0x1D0` keeps its
+// address and is mirrored by `REG_SAMPLE_LOOP_TIME_US`):
+//
+// - `SampleTimestampUs` (`u32`, `0x2A8`): MCU microsecond timestamp of the
+//   latest control-loop sample; enables synchronized
+//   `(theta_mot, theta_out, t_us)` capture and jitter measurement.
+// - `SampleLoopTimeUs` (`u16`, `0x2AC`): measured execution duration of
+//   that tick in microseconds (`0x2AE..0x2B0` reserved padding).
+// - `RawSensorAngle` (`f32`, `0x2B0`): uncalibrated raw sensor angle in
+//   `[0, 2π)` prior to `zero_angle` / `sensor_dir` transforms (`0.0` when
+//   no sensor is fitted/readable).
+// - `PhaseCurrentA/B/C` (`f32`, `0x2B4..0x2C0`): measured phase currents
+//   in amperes where shunt/mirror sensing is equipped (`f32::NAN` when
+//   unequipped; mirror-only backends report the sensed phase in `A` and
+//   `0.0` in `B`/`C`).
+//
+// Telemetry is read-only diagnostic data: it is never staged through the
+// transactional `CMD_APPLY_CONFIG` path and does not gate configuration.
+
+/// First byte of the raw HIL diagnostic telemetry block (`0x2A8`).
+pub const REG_HIL_TELEMETRY_BASE: usize = CONTROL_TABLE_ADRC_END;
+/// Microsecond timestamp of the latest control-loop sample (`u32`, `0x2A8`, RO).
+pub const REG_SAMPLE_TIMESTAMP_US: usize = 0x2A8;
+/// Measured execution duration of the latest tick (`u16`, `0x2AC`, RO);
+/// mirror of the in-table [`REG_LOOP_TIME_US`] for single-burst HIL reads.
+pub const REG_SAMPLE_LOOP_TIME_US: usize = 0x2AC;
+/// Uncalibrated raw sensor angle in `[0, 2π)` (`f32`, `0x2B0`, RO).
+pub const REG_RAW_SENSOR_ANGLE: usize = 0x2B0;
+/// Measured phase-A current (`f32`, amperes, `0x2B4`, RO).
+pub const REG_PHASE_CURRENT_A: usize = 0x2B4;
+/// Measured phase-B current (`f32`, amperes, `0x2B8`, RO).
+pub const REG_PHASE_CURRENT_B: usize = 0x2B8;
+/// Measured phase-C current (`f32`, amperes, `0x2BC`, RO).
+pub const REG_PHASE_CURRENT_C: usize = 0x2BC;
+/// Exclusive end of the raw HIL diagnostic telemetry block (`0x2C0`).
+pub const REG_HIL_TELEMETRY_END: usize = 0x2C0;
+/// Byte length of the raw HIL diagnostic telemetry block.
+pub const HIL_TELEMETRY_LEN: usize = REG_HIL_TELEMETRY_END - REG_HIL_TELEMETRY_BASE;
+/// Exclusive end of the extended register space (`0x200` table +
+/// extended masks/ADRC/HIL blocks, currently `0x2C0`).
+pub const CONTROL_TABLE_EXTENDED_SIZE: usize = REG_HIL_TELEMETRY_END;
 
 /// Numerical value for [`OuterControllerMode::Pid`] in `OuterController{i}Mode`.
 pub const OUTER_CONTROLLER_PID: u8 = 0;
@@ -1477,8 +1528,14 @@ impl BurstBlock {
         self.offset + self.len
     }
 
-    /// Whether `[offset, offset+len)` lies inside the 512-byte table.
+    /// Whether `[offset, offset+len)` lies inside the table plus its
+    /// extended MultiBus space ([`CONTROL_TABLE_EXTENDED_SIZE`]).
     pub const fn is_valid(self) -> bool {
+        (self.offset as usize) + (self.len as usize) <= CONTROL_TABLE_EXTENDED_SIZE && self.len > 0
+    }
+
+    /// Whether `[offset, offset+len)` lies inside the 512-byte table.
+    pub const fn is_in_table(self) -> bool {
         (self.offset as usize) + (self.len as usize) <= CONTROL_TABLE_SIZE && self.len > 0
     }
 
@@ -1563,6 +1620,15 @@ pub const BURST_BLOCK_CONFIG_GENERATION: BurstBlock = BurstBlock {
     name: "config_generation",
     offset: REG_CONFIG_GENERATION as u16,
     len: CONFIG_GENERATION_LEN as u16,
+};
+
+/// Raw HIL diagnostic telemetry span ([`REG_SAMPLE_TIMESTAMP_US`], 24 bytes
+/// in extended MultiBus space): timestamp, loop time, raw sensor angle and
+/// phase currents in one burst read for synchronized HIL sampling.
+pub const BURST_BLOCK_HIL_TELEMETRY: BurstBlock = BurstBlock {
+    name: "hil_telemetry",
+    offset: REG_SAMPLE_TIMESTAMP_US as u16,
+    len: HIL_TELEMETRY_LEN as u16,
 };
 
 /// The three contiguous spans carrying a full runtime INI profile:
@@ -1785,6 +1851,12 @@ pub mod bus {
     pub const REG_CMD_APPLY_CONFIG: u16 = super::REG_CMD_APPLY_CONFIG as u16;
     pub const CMD_APPLY_CONFIG_REG: u16 = super::CMD_APPLY_CONFIG_REG as u16;
     pub const REG_CONFIG_GENERATION: u16 = super::REG_CONFIG_GENERATION as u16;
+    pub const REG_SAMPLE_TIMESTAMP_US: u16 = super::REG_SAMPLE_TIMESTAMP_US as u16;
+    pub const REG_SAMPLE_LOOP_TIME_US: u16 = super::REG_SAMPLE_LOOP_TIME_US as u16;
+    pub const REG_RAW_SENSOR_ANGLE: u16 = super::REG_RAW_SENSOR_ANGLE as u16;
+    pub const REG_PHASE_CURRENT_A: u16 = super::REG_PHASE_CURRENT_A as u16;
+    pub const REG_PHASE_CURRENT_B: u16 = super::REG_PHASE_CURRENT_B as u16;
+    pub const REG_PHASE_CURRENT_C: u16 = super::REG_PHASE_CURRENT_C as u16;
 }
 
 /// `usize` byte offsets for firmware `[u8; CONTROL_TABLE_SIZE]` tables.
@@ -2004,6 +2076,12 @@ pub mod offsets {
     pub const REG_CMD_APPLY_CONFIG: usize = super::REG_CMD_APPLY_CONFIG;
     pub const CMD_APPLY_CONFIG_REG: usize = super::CMD_APPLY_CONFIG_REG;
     pub const REG_CONFIG_GENERATION: usize = super::REG_CONFIG_GENERATION;
+    pub const REG_SAMPLE_TIMESTAMP_US: usize = super::REG_SAMPLE_TIMESTAMP_US;
+    pub const REG_SAMPLE_LOOP_TIME_US: usize = super::REG_SAMPLE_LOOP_TIME_US;
+    pub const REG_RAW_SENSOR_ANGLE: usize = super::REG_RAW_SENSOR_ANGLE;
+    pub const REG_PHASE_CURRENT_A: usize = super::REG_PHASE_CURRENT_A;
+    pub const REG_PHASE_CURRENT_B: usize = super::REG_PHASE_CURRENT_B;
+    pub const REG_PHASE_CURRENT_C: usize = super::REG_PHASE_CURRENT_C;
 }
 
 #[cfg(test)]
@@ -2113,6 +2191,7 @@ mod tests {
             BURST_BLOCK_COMMAND,
             BURST_BLOCK_TELEMETRY,
             BURST_BLOCK_CONFIG_GENERATION,
+            BURST_BLOCK_HIL_TELEMETRY,
         ] {
             assert!(block.is_valid(), "{} must lie inside the table", block.name);
         }
@@ -2257,7 +2336,10 @@ mod tests {
         // masks 0x250.., half-bridge counts 0x260..).
         assert_eq!(REG_OUTER_CONTROLLER0_MODE, 0x264);
         assert_eq!(REG_ADRC_JOINT0_BASE, 0x268);
-        assert_eq!(CONTROL_TABLE_EXTENDED_SIZE, 0x2A8);
+        assert_eq!(CONTROL_TABLE_ADRC_END, 0x2A8);
+        // Extended size grew past the ADRC end with the HIL telemetry
+        // block (automated-hil-test-harness); ADRC offsets unchanged.
+        assert_eq!(CONTROL_TABLE_EXTENDED_SIZE, 0x2C0);
         assert!(REG_OUTER_CONTROLLER0_MODE > REG_DRIVER3_HALF_BRIDGE_COUNT);
 
         // (start, exclusive_end) of every extended allocation.
@@ -2305,16 +2387,96 @@ mod tests {
         // Slot helpers tile the block exactly and reject slot 4.
         assert_eq!(reg_outer_controller_mode(3), Some(0x267));
         assert_eq!(reg_adrc_joint_base(3), Some(0x298));
-        assert_eq!(reg_adrc_limit(3).unwrap() + 4, CONTROL_TABLE_EXTENDED_SIZE);
+        assert_eq!(reg_adrc_limit(3).unwrap() + 4, CONTROL_TABLE_ADRC_END);
         assert_eq!(reg_outer_controller_mode(4), None);
         assert_eq!(reg_adrc_omega_c(4), None);
         assert_eq!(reg_adrc_omega_o(4), None);
         assert_eq!(reg_adrc_b0(4), None);
         assert_eq!(reg_adrc_limit(4), None);
         // Named aliases and bus/offsets mirrors agree.
-        assert_eq!(REG_JOINT3_ADRC_LIMIT + 4, CONTROL_TABLE_EXTENDED_SIZE);
+        assert_eq!(REG_JOINT3_ADRC_LIMIT + 4, CONTROL_TABLE_ADRC_END);
         assert_eq!(bus::REG_JOINT0_ADRC_OMEGA_C, REG_JOINT0_ADRC_OMEGA_C as u16);
         assert_eq!(offsets::REG_OUTER_CONTROLLER2_MODE, REG_OUTER_CONTROLLER2_MODE);
+    }
+
+    #[test]
+    fn hil_telemetry_registers_occupy_free_extended_space_only() {
+        // No renumbering: the HIL block starts exactly at the end of the
+        // ADRC block (0x2A8) and every previously allocated register —
+        // in-table and extended — is pairwise disjoint from it.
+        assert_eq!(REG_SAMPLE_TIMESTAMP_US, 0x2A8);
+        assert_eq!(REG_SAMPLE_LOOP_TIME_US, 0x2AC);
+        assert_eq!(REG_RAW_SENSOR_ANGLE, 0x2B0);
+        assert_eq!(REG_PHASE_CURRENT_A, 0x2B4);
+        assert_eq!(REG_PHASE_CURRENT_B, 0x2B8);
+        assert_eq!(REG_PHASE_CURRENT_C, 0x2BC);
+        assert_eq!(REG_HIL_TELEMETRY_END, 0x2C0);
+        assert_eq!(HIL_TELEMETRY_LEN, 0x18);
+        assert_eq!(CONTROL_TABLE_EXTENDED_SIZE, REG_HIL_TELEMETRY_END);
+        assert_eq!(REG_HIL_TELEMETRY_BASE, CONTROL_TABLE_ADRC_END);
+        // ADRC joint-3 limit ends where the HIL block begins.
+        assert_eq!(reg_adrc_limit(3).unwrap() + 4, REG_SAMPLE_TIMESTAMP_US);
+
+        let hil: [(usize, usize); 6] = [
+            (REG_SAMPLE_TIMESTAMP_US, REG_SAMPLE_TIMESTAMP_US + 4),
+            (REG_SAMPLE_LOOP_TIME_US, REG_SAMPLE_LOOP_TIME_US + 2),
+            (REG_RAW_SENSOR_ANGLE, REG_RAW_SENSOR_ANGLE + 4),
+            (REG_PHASE_CURRENT_A, REG_PHASE_CURRENT_A + 4),
+            (REG_PHASE_CURRENT_B, REG_PHASE_CURRENT_B + 4),
+            (REG_PHASE_CURRENT_C, REG_PHASE_CURRENT_C + 4),
+        ];
+        let disjoint = |a: (usize, usize), b: (usize, usize)| a.1 <= b.0 || b.1 <= a.0;
+
+        // Every extended allocation that predates this block.
+        let prior_extended: [(usize, usize); 11] = [
+            (REG_SENSOR0_SUPPORTED_MASK, REG_SENSOR0_SUPPORTED_MASK + 2),
+            (REG_SENSOR1_SUPPORTED_MASK, REG_SENSOR1_SUPPORTED_MASK + 2),
+            (REG_SENSOR2_SUPPORTED_MASK, REG_SENSOR2_SUPPORTED_MASK + 2),
+            (REG_SENSOR3_SUPPORTED_MASK, REG_SENSOR3_SUPPORTED_MASK + 2),
+            (REG_SENSOR_MAP, REG_SENSOR_MAP + 4),
+            (REG_DRIVER0_CAPABLE_MOTOR_MASK, REG_DRIVER0_CAPABLE_MOTOR_MASK + 2),
+            (REG_DRIVER1_CAPABLE_MOTOR_MASK, REG_DRIVER1_CAPABLE_MOTOR_MASK + 2),
+            (REG_DRIVER2_CAPABLE_MOTOR_MASK, REG_DRIVER2_CAPABLE_MOTOR_MASK + 2),
+            (REG_DRIVER3_CAPABLE_MOTOR_MASK, REG_DRIVER3_CAPABLE_MOTOR_MASK + 2),
+            (REG_DRIVER0_HALF_BRIDGE_COUNT, REG_DRIVER3_HALF_BRIDGE_COUNT + 1),
+            (REG_ADRC_JOINT0_BASE, CONTROL_TABLE_ADRC_END),
+        ];
+        for (i, &a) in hil.iter().enumerate() {
+            assert!(a.0 >= CONTROL_TABLE_SIZE, "HIL reg {a:?} inside the 512B table");
+            assert!(a.1 <= CONTROL_TABLE_EXTENDED_SIZE);
+            for &p in &prior_extended {
+                assert!(disjoint(a, p), "HIL range {a:?} overlaps prior extended {p:?}");
+            }
+            for &b in hil.iter().skip(i + 1) {
+                assert!(disjoint(a, b), "HIL ranges {a:?} and {b:?} overlap");
+            }
+            // No in-table register address collides (spot-check the
+            // neighbourhood the legacy loop-time register lives in).
+            assert_ne!(a.0, REG_LOOP_TIME_US);
+            assert_ne!(a.0, REG_CONFIG_GENERATION);
+            assert_ne!(a.0, REG_HARDWARE_CAPABILITIES);
+        }
+        // The 2-byte padding at 0x2AE..0x2B0 stays reserved inside the block.
+        assert_eq!(REG_SAMPLE_LOOP_TIME_US + 2 + 2, REG_RAW_SENSOR_ANGLE);
+
+        // Burst coverage: one block spans the whole telemetry group and
+        // nothing before it.
+        assert_eq!((BURST_BLOCK_HIL_TELEMETRY.offset, BURST_BLOCK_HIL_TELEMETRY.len), (0x2A8, 0x18));
+        assert!(BURST_BLOCK_HIL_TELEMETRY.is_valid());
+        assert!(!BURST_BLOCK_HIL_TELEMETRY.is_in_table());
+        assert!(BURST_BLOCK_HIL_TELEMETRY.contains(REG_SAMPLE_TIMESTAMP_US as u16));
+        assert!(BURST_BLOCK_HIL_TELEMETRY.contains(REG_PHASE_CURRENT_C as u16));
+        assert!(!BURST_BLOCK_HIL_TELEMETRY.contains(REG_ADRC_JOINT0_BASE as u16));
+        assert_eq!(
+            BURST_BLOCK_HIL_TELEMETRY.relative_offset(REG_RAW_SENSOR_ANGLE as u16),
+            Some(0x08)
+        );
+
+        // bus/offsets mirrors agree.
+        assert_eq!(bus::REG_SAMPLE_TIMESTAMP_US, REG_SAMPLE_TIMESTAMP_US as u16);
+        assert_eq!(bus::REG_PHASE_CURRENT_C, REG_PHASE_CURRENT_C as u16);
+        assert_eq!(offsets::REG_RAW_SENSOR_ANGLE, REG_RAW_SENSOR_ANGLE);
+        assert_eq!(offsets::REG_SAMPLE_LOOP_TIME_US, REG_SAMPLE_LOOP_TIME_US);
     }
 
     #[test]
