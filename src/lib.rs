@@ -417,6 +417,203 @@ pub const fn reg_sensor_type(slot: usize) -> Option<usize> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Runtime motor type & driver capability (runtime-motor-type-and-driver-presets)
+// ---------------------------------------------------------------------------
+//
+// `Motor{i}Type` occupies previously-reserved singleton bytes — no existing
+// register is renumbered (same allocation discipline as
+// `REG_CMD_APPLY_CONFIG`/`REG_CONFIG_GENERATION`):
+//   - `Motor0Type`/`Motor1Type`: command-block alignment padding `0x12E..0x12F`
+//   - `Motor2Type`/`Motor3Type`: reserved RAM tail `0x1D5..0x1D7` (0x1D7 stays
+//     reserved; `0x1D8` is `REG_HARDWARE_ERROR_STATUS_EXT`)
+/// Runtime motor type for slot 0 (`0x12E`, formerly command-block padding).
+pub const REG_MOTOR0_TYPE: usize = 0x12E;
+/// Runtime motor type for slot 1 (`0x12F`, formerly command-block padding).
+pub const REG_MOTOR1_TYPE: usize = 0x12F;
+/// Runtime motor type for slot 2 (`0x1D5`, formerly reserved tail).
+pub const REG_MOTOR2_TYPE: usize = 0x1D5;
+/// Runtime motor type for slot 3 (`0x1D6`, formerly reserved tail).
+pub const REG_MOTOR3_TYPE: usize = 0x1D6;
+
+/// Numerical value for [`MotorType::None`] in `Motor{i}Type`.
+pub const MOTOR_TYPE_NONE: u8 = 0;
+/// Numerical value for [`MotorType::Bldc`] in `Motor{i}Type`.
+pub const MOTOR_TYPE_BLDC: u8 = 1;
+/// Numerical value for [`MotorType::Dc`] in `Motor{i}Type`.
+pub const MOTOR_TYPE_DC: u8 = 2;
+/// Numerical value for [`MotorType::Stepper`] in `Motor{i}Type`.
+pub const MOTOR_TYPE_STEPPER: u8 = 3;
+
+/// Half-bridge claims per [`MotorType`]: BLDC needs 3 half-bridges, a
+/// center-aligned DC H-bridge 2, a 2-phase stepper 4, `None` claims none.
+pub const MOTOR_TYPE_HALF_BRIDGE_CLAIM: [u8; 4] = [0, 3, 2, 4];
+
+/// Return the byte offset for motor slot `slot` (`0..4`) `Motor{i}Type`.
+pub const fn reg_motor_type(slot: usize) -> Option<usize> {
+    match slot {
+        0 => Some(REG_MOTOR0_TYPE),
+        1 => Some(REG_MOTOR1_TYPE),
+        2 => Some(REG_MOTOR2_TYPE),
+        3 => Some(REG_MOTOR3_TYPE),
+        _ => None,
+    }
+}
+
+/// Runtime-selectable motor topology stored per slot in `Motor{i}Type`.
+///
+/// The capable set for a driver slot is published in
+/// `Driver{i}CapableMotorMask` (bit `1 << MotorType as u8`, bit 15 =
+/// [`MOTOR_MASK_LOCKED_BIT`] when the driver is compile-time locked).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum MotorType {
+    /// No motor / channel disabled (claims 0 half-bridges).
+    #[default]
+    None = MOTOR_TYPE_NONE,
+    /// 3-phase BLDC over 3 half-bridges (SVPWM / sine modulation).
+    Bldc = MOTOR_TYPE_BLDC,
+    /// DC motor over 2 half-bridges as a center-aligned H-bridge.
+    Dc = MOTOR_TYPE_DC,
+    /// 2-phase stepper over 4 half-bridges (or indexed STEP/DIR silicon).
+    Stepper = MOTOR_TYPE_STEPPER,
+}
+
+impl MotorType {
+    /// All canonical [`MotorType`] variants in ascending discriminant order.
+    pub const ALL: &'static [MotorType] =
+        &[Self::None, Self::Bldc, Self::Dc, Self::Stepper];
+
+    /// Capability bitmask bit (`1 << (self as u8)`) for `Driver{i}CapableMotorMask`.
+    #[inline]
+    pub const fn bit(self) -> u16 {
+        1u16 << (self as u8)
+    }
+
+    /// Half-bridges claimed on a half-bridge stage (indexed STEP/DIR drivers
+    /// report `0` at the BSP preset layer; see `bare-bsp` driver presets).
+    #[inline]
+    pub const fn half_bridge_claim(self) -> u8 {
+        MOTOR_TYPE_HALF_BRIDGE_CLAIM[self as usize]
+    }
+
+    /// Canonical lowercase INI identifier string.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Bldc => "bldc",
+            Self::Dc => "dc",
+            Self::Stepper => "stepper",
+        }
+    }
+
+    /// Parse from a case-insensitive INI/CLI string (`none`, `bldc`, `dc`,
+    /// `stepper`; `BLDC`/`DC` acronyms preserved upstream-style).
+    pub fn from_str_name(s: &str) -> Option<Self> {
+        let t = s.trim();
+        if t.eq_ignore_ascii_case("none") || t.eq_ignore_ascii_case("off") {
+            Some(Self::None)
+        } else if t.eq_ignore_ascii_case("bldc") {
+            Some(Self::Bldc)
+        } else if t.eq_ignore_ascii_case("dc") {
+            Some(Self::Dc)
+        } else if t.eq_ignore_ascii_case("stepper") {
+            Some(Self::Stepper)
+        } else {
+            None
+        }
+    }
+}
+
+impl TryFrom<u8> for MotorType {
+    type Error = u8;
+
+    fn try_from(val: u8) -> Result<Self, Self::Error> {
+        match val {
+            MOTOR_TYPE_NONE => Ok(Self::None),
+            MOTOR_TYPE_BLDC => Ok(Self::Bldc),
+            MOTOR_TYPE_DC => Ok(Self::Dc),
+            MOTOR_TYPE_STEPPER => Ok(Self::Stepper),
+            other => Err(other),
+        }
+    }
+}
+
+/// Bit 15 of `Driver{i}CapableMotorMask` (`0x8000`): set when the driver slot
+/// is locked (`runtime_configurable == false`, e.g. dedicated STEP/DIR
+/// silicon or a fixed `generic_hbridge`), mirroring [`SENSOR_MASK_LOCKED_BIT`].
+pub const MOTOR_MASK_LOCKED_BIT: u16 = 0x8000;
+
+/// Per-slot read-only `u16` capable-motor mask + lock bit (extended MultiBus
+/// space beyond the 512-byte table, mirroring `Sensor{i}SupportedMask` at
+/// `0x230..`; firmware seeds the value from the BSP driver preset).
+pub const REG_DRIVER0_CAPABLE_MOTOR_MASK: usize = 0x250;
+/// Per-slot read-only `u16` capable-motor mask + lock bit for driver slot 1.
+pub const REG_DRIVER1_CAPABLE_MOTOR_MASK: usize = 0x254;
+/// Per-slot read-only `u16` capable-motor mask + lock bit for driver slot 2.
+pub const REG_DRIVER2_CAPABLE_MOTOR_MASK: usize = 0x258;
+/// Per-slot read-only `u16` capable-motor mask + lock bit for driver slot 3.
+pub const REG_DRIVER3_CAPABLE_MOTOR_MASK: usize = 0x25C;
+
+/// Per-slot read-only half-bridge count (`u8`; `0` = indexed STEP/DIR silicon
+/// with no half-bridge stage, extended MultiBus space as above).
+pub const REG_DRIVER0_HALF_BRIDGE_COUNT: usize = 0x260;
+/// Per-slot read-only half-bridge count for driver slot 1.
+pub const REG_DRIVER1_HALF_BRIDGE_COUNT: usize = 0x261;
+/// Per-slot read-only half-bridge count for driver slot 2.
+pub const REG_DRIVER2_HALF_BRIDGE_COUNT: usize = 0x262;
+/// Per-slot read-only half-bridge count for driver slot 3.
+pub const REG_DRIVER3_HALF_BRIDGE_COUNT: usize = 0x263;
+
+/// Return the MultiBus register offset for `Driver{slot}CapableMotorMask` (`0..4`).
+#[inline]
+pub const fn reg_driver_capable_motor_mask(slot: usize) -> Option<usize> {
+    match slot {
+        0 => Some(REG_DRIVER0_CAPABLE_MOTOR_MASK),
+        1 => Some(REG_DRIVER1_CAPABLE_MOTOR_MASK),
+        2 => Some(REG_DRIVER2_CAPABLE_MOTOR_MASK),
+        3 => Some(REG_DRIVER3_CAPABLE_MOTOR_MASK),
+        _ => None,
+    }
+}
+
+/// Return the MultiBus register offset for `Driver{slot}HalfBridgeCount` (`0..4`).
+#[inline]
+pub const fn reg_driver_half_bridge_count(slot: usize) -> Option<usize> {
+    match slot {
+        0 => Some(REG_DRIVER0_HALF_BRIDGE_COUNT),
+        1 => Some(REG_DRIVER1_HALF_BRIDGE_COUNT),
+        2 => Some(REG_DRIVER2_HALF_BRIDGE_COUNT),
+        3 => Some(REG_DRIVER3_HALF_BRIDGE_COUNT),
+        _ => None,
+    }
+}
+
+/// Encode `(capable_motor_mask, runtime_configurable)` into the wire `u16`
+/// format for `Driver{i}CapableMotorMask` (bit 15 = `!runtime_configurable`).
+#[inline]
+pub const fn encode_driver_capable_motor_mask(
+    capable_motor_mask: u16,
+    runtime_configurable: bool,
+) -> u16 {
+    (capable_motor_mask & !MOTOR_MASK_LOCKED_BIT)
+        | if runtime_configurable {
+            0
+        } else {
+            MOTOR_MASK_LOCKED_BIT
+        }
+}
+
+/// Decode a wire `Driver{i}CapableMotorMask` `u16` into
+/// `(capable_motor_mask, runtime_configurable)`.
+#[inline]
+pub const fn decode_driver_capable_motor_mask(raw: u16) -> (u16, bool) {
+    (
+        raw & !MOTOR_MASK_LOCKED_BIT,
+        (raw & MOTOR_MASK_LOCKED_BIT) == 0,
+    )
+}
+
 /// Return the EEPROM byte offset for sensor slot `slot` (`0..4`) `SensorBusAddr`.
 pub const fn reg_sensor_bus_addr(slot: usize) -> Option<usize> {
     match slot {
@@ -1318,6 +1515,26 @@ pub mod bus {
     pub const REG_SENSOR2_SUPPORTED_MASK: u16 = super::REG_SENSOR2_SUPPORTED_MASK as u16;
     pub const REG_SENSOR3_SUPPORTED_MASK: u16 = super::REG_SENSOR3_SUPPORTED_MASK as u16;
     pub const REG_SENSOR_MAP: u16 = super::REG_SENSOR_MAP as u16;
+    pub const REG_MOTOR0_TYPE: u16 = super::REG_MOTOR0_TYPE as u16;
+    pub const REG_MOTOR1_TYPE: u16 = super::REG_MOTOR1_TYPE as u16;
+    pub const REG_MOTOR2_TYPE: u16 = super::REG_MOTOR2_TYPE as u16;
+    pub const REG_MOTOR3_TYPE: u16 = super::REG_MOTOR3_TYPE as u16;
+    pub const REG_DRIVER0_CAPABLE_MOTOR_MASK: u16 =
+        super::REG_DRIVER0_CAPABLE_MOTOR_MASK as u16;
+    pub const REG_DRIVER1_CAPABLE_MOTOR_MASK: u16 =
+        super::REG_DRIVER1_CAPABLE_MOTOR_MASK as u16;
+    pub const REG_DRIVER2_CAPABLE_MOTOR_MASK: u16 =
+        super::REG_DRIVER2_CAPABLE_MOTOR_MASK as u16;
+    pub const REG_DRIVER3_CAPABLE_MOTOR_MASK: u16 =
+        super::REG_DRIVER3_CAPABLE_MOTOR_MASK as u16;
+    pub const REG_DRIVER0_HALF_BRIDGE_COUNT: u16 =
+        super::REG_DRIVER0_HALF_BRIDGE_COUNT as u16;
+    pub const REG_DRIVER1_HALF_BRIDGE_COUNT: u16 =
+        super::REG_DRIVER1_HALF_BRIDGE_COUNT as u16;
+    pub const REG_DRIVER2_HALF_BRIDGE_COUNT: u16 =
+        super::REG_DRIVER2_HALF_BRIDGE_COUNT as u16;
+    pub const REG_DRIVER3_HALF_BRIDGE_COUNT: u16 =
+        super::REG_DRIVER3_HALF_BRIDGE_COUNT as u16;
     pub const REG_CALIB_CMD: u16 = super::REG_CALIB_CMD as u16;
     pub const REG_CMD_APPLY_CONFIG: u16 = super::REG_CMD_APPLY_CONFIG as u16;
     pub const CMD_APPLY_CONFIG_REG: u16 = super::CMD_APPLY_CONFIG_REG as u16;
@@ -1505,6 +1722,18 @@ pub mod offsets {
     pub const REG_SENSOR2_SUPPORTED_MASK: usize = super::REG_SENSOR2_SUPPORTED_MASK;
     pub const REG_SENSOR3_SUPPORTED_MASK: usize = super::REG_SENSOR3_SUPPORTED_MASK;
     pub const REG_SENSOR_MAP: usize = super::REG_SENSOR_MAP;
+    pub const REG_MOTOR0_TYPE: usize = super::REG_MOTOR0_TYPE;
+    pub const REG_MOTOR1_TYPE: usize = super::REG_MOTOR1_TYPE;
+    pub const REG_MOTOR2_TYPE: usize = super::REG_MOTOR2_TYPE;
+    pub const REG_MOTOR3_TYPE: usize = super::REG_MOTOR3_TYPE;
+    pub const REG_DRIVER0_CAPABLE_MOTOR_MASK: usize = super::REG_DRIVER0_CAPABLE_MOTOR_MASK;
+    pub const REG_DRIVER1_CAPABLE_MOTOR_MASK: usize = super::REG_DRIVER1_CAPABLE_MOTOR_MASK;
+    pub const REG_DRIVER2_CAPABLE_MOTOR_MASK: usize = super::REG_DRIVER2_CAPABLE_MOTOR_MASK;
+    pub const REG_DRIVER3_CAPABLE_MOTOR_MASK: usize = super::REG_DRIVER3_CAPABLE_MOTOR_MASK;
+    pub const REG_DRIVER0_HALF_BRIDGE_COUNT: usize = super::REG_DRIVER0_HALF_BRIDGE_COUNT;
+    pub const REG_DRIVER1_HALF_BRIDGE_COUNT: usize = super::REG_DRIVER1_HALF_BRIDGE_COUNT;
+    pub const REG_DRIVER2_HALF_BRIDGE_COUNT: usize = super::REG_DRIVER2_HALF_BRIDGE_COUNT;
+    pub const REG_DRIVER3_HALF_BRIDGE_COUNT: usize = super::REG_DRIVER3_HALF_BRIDGE_COUNT;
     pub const REG_CALIB_CMD: usize = super::REG_CALIB_CMD;
     pub const REG_CMD_APPLY_CONFIG: usize = super::REG_CMD_APPLY_CONFIG;
     pub const CMD_APPLY_CONFIG_REG: usize = super::CMD_APPLY_CONFIG_REG;
@@ -1680,5 +1909,76 @@ mod tests {
             Some((REG_PWM_FREQUENCY_HZ - BURST_BLOCK_SENSOR_BUS.offset as usize) as u16)
         );
         assert_eq!(BURST_BLOCK_SENSOR_BUS.relative_offset(0x60), None);
+    }
+
+    #[test]
+    fn motor_type_registers_occupy_reserved_bytes_only() {
+        // No renumbering: Motor{i}Type bytes were previously reserved
+        // (command-block padding 0x12E..0x12F, RAM tail 0x1D5..0x1D7).
+        assert_eq!(REG_MOTOR0_TYPE, 0x12E);
+        assert_eq!(REG_MOTOR1_TYPE, 0x12F);
+        assert_eq!(REG_MOTOR2_TYPE, 0x1D5);
+        assert_eq!(REG_MOTOR3_TYPE, 0x1D6);
+        for slot in 0..4 {
+            let off = reg_motor_type(slot).unwrap();
+            assert!(off < CONTROL_TABLE_SIZE);
+            // Must not collide with neighbouring named registers.
+            assert_ne!(off, REG_TORQUE_ENABLE);
+            assert_ne!(off, REG_OPERATING_MODE);
+            assert_ne!(off, REG_CPU_LOAD_PCT);
+            assert_ne!(off, REG_HARDWARE_ERROR_STATUS_EXT);
+            assert_eq!(bus::REG_MOTOR0_TYPE, REG_MOTOR0_TYPE as u16);
+            assert_eq!(offsets::REG_MOTOR3_TYPE, REG_MOTOR3_TYPE);
+        }
+        assert_eq!(reg_motor_type(4), None);
+        // 0x1D7 stays reserved (next named register is at 0x1D8).
+        assert!(REG_MOTOR3_TYPE < REG_HARDWARE_ERROR_STATUS_EXT);
+        assert_eq!(REG_HARDWARE_ERROR_STATUS_EXT, 0x1D8);
+    }
+
+    #[test]
+    fn motor_type_enum_masks_and_claims() {
+        assert_eq!(MotorType::None as u8, MOTOR_TYPE_NONE);
+        assert_eq!(MotorType::Bldc as u8, 1);
+        assert_eq!(MotorType::Dc as u8, 2);
+        assert_eq!(MotorType::Stepper as u8, 3);
+        assert_eq!(MotorType::None.half_bridge_claim(), 0);
+        assert_eq!(MotorType::Bldc.half_bridge_claim(), 3);
+        assert_eq!(MotorType::Dc.half_bridge_claim(), 2);
+        assert_eq!(MotorType::Stepper.half_bridge_claim(), 4);
+        for ty in MotorType::ALL {
+            assert_eq!(MotorType::try_from(*ty as u8), Ok(*ty));
+            assert_eq!(MotorType::from_str_name(ty.as_str()), Some(*ty));
+        }
+        assert_eq!(MotorType::from_str_name("BLDC"), Some(MotorType::Bldc));
+        assert_eq!(MotorType::from_str_name("DC"), Some(MotorType::Dc));
+        assert_eq!(MotorType::try_from(4), Err(4));
+
+        // Driver mask encode/decode mirrors the sensor-mask wire format.
+        let locked = encode_driver_capable_motor_mask(
+            MotorType::Bldc.bit() | MotorType::Dc.bit(),
+            false,
+        );
+        assert_eq!(locked & MOTOR_MASK_LOCKED_BIT, MOTOR_MASK_LOCKED_BIT);
+        assert_eq!(
+            decode_driver_capable_motor_mask(locked),
+            (MotorType::Bldc.bit() | MotorType::Dc.bit(), false)
+        );
+        let open = encode_driver_capable_motor_mask(MotorType::Stepper.bit(), true);
+        assert_eq!(open & MOTOR_MASK_LOCKED_BIT, 0);
+        assert_eq!(
+            decode_driver_capable_motor_mask(open),
+            (MotorType::Stepper.bit(), true)
+        );
+
+        for slot in 0..4 {
+            assert!(reg_driver_capable_motor_mask(slot).unwrap() >= CONTROL_TABLE_SIZE);
+            assert!(reg_driver_half_bridge_count(slot).unwrap() >= CONTROL_TABLE_SIZE);
+        }
+        assert_eq!(reg_driver_capable_motor_mask(4), None);
+        assert_eq!(reg_driver_half_bridge_count(4), None);
+        // Extended driver space must not collide with sensor masks/map.
+        assert!(REG_DRIVER0_CAPABLE_MOTOR_MASK > REG_SENSOR_MAP + 4);
+        assert!(REG_DRIVER0_HALF_BRIDGE_COUNT > REG_DRIVER3_CAPABLE_MOTOR_MASK + 2);
     }
 }
