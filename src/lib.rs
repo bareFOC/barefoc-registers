@@ -614,6 +614,232 @@ pub const fn decode_driver_capable_motor_mask(raw: u16) -> (u16, bool) {
     )
 }
 
+// ---------------------------------------------------------------------------
+// Per-joint outer controller selection & ADRC tuning
+// (add-adrc-kinematics-controller)
+// ---------------------------------------------------------------------------
+//
+// The 512-byte table has no contiguous free span left for per-joint ADRC
+// parameters (the motor bank is fully packed and the UID/joint-name fields
+// are occupied), so — following the `Driver{i}CapableMotorMask` precedent
+// — these registers live in the extended MultiBus space beyond the table,
+// immediately after `Driver{i}HalfBridgeCount` (`0x260..0x263`). No existing
+// register is renumbered:
+//
+// - `OuterController{i}Mode` (`u8`): `0x264..0x267` (one byte per joint,
+//   packed like the half-bridge counts).
+// - Per-joint ADRC gains, 16 bytes per joint at `0x268 + 16·joint`:
+//   `AdrcOmegaC` (`f32`, +0x00), `AdrcOmegaO` (`f32`, +0x04), `AdrcB0`
+//   (`f32`, +0x08), `AdrcLimit` (`f32`, +0x0C). Joint 3 ends at `0x2A8`.
+//
+// `ControlTable` mirrors these registers in dedicated per-joint fields
+// (like `driver_capable_motor_masks`) and validates them in the
+// transactional `CMD_APPLY_CONFIG` path; persistence across reboot is via
+// the runtime INI profile (`bare-bsp`), which bareConfig re-applies — the
+// same mechanism `Motor{i}Type` (RAM-area bytes) already relies on.
+
+/// First byte of the per-joint `OuterControllerMode` block (`0x264`, u8 ×4).
+pub const REG_OUTER_CONTROLLER0_MODE: usize = 0x264;
+/// Per-joint outer-controller mode for joint 1 (`0x265`).
+pub const REG_OUTER_CONTROLLER1_MODE: usize = 0x265;
+/// Per-joint outer-controller mode for joint 2 (`0x266`).
+pub const REG_OUTER_CONTROLLER2_MODE: usize = 0x266;
+/// Per-joint outer-controller mode for joint 3 (`0x267`).
+pub const REG_OUTER_CONTROLLER3_MODE: usize = 0x267;
+
+/// First byte of the per-joint ADRC gain blocks (`0x268`); each joint
+/// occupies 16 bytes (`ωc`, `ωo`, `b0`, `limit`, all `f32` LE).
+pub const REG_ADRC_JOINT0_BASE: usize = 0x268;
+/// Byte stride of one joint's ADRC gain block.
+pub const REG_ADRC_JOINT_STRIDE: usize = 16;
+/// Exclusive end of the extended ADRC register space (`0x2A8`).
+pub const CONTROL_TABLE_EXTENDED_SIZE: usize = 0x2A8;
+
+/// Numerical value for [`OuterControllerMode::Pid`] in `OuterController{i}Mode`.
+pub const OUTER_CONTROLLER_PID: u8 = 0;
+/// Numerical value for [`OuterControllerMode::Adrc`] in `OuterController{i}Mode`.
+pub const OUTER_CONTROLLER_ADRC: u8 = 1;
+
+/// Per-joint selectable outer-loop controller stored in
+/// `OuterController{i}Mode`. `Pid` is the historical default and is
+/// behaviour-identical to the pre-ADRC firmware when unused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum OuterControllerMode {
+    /// Classic PID outer loop ([`PIDController`] upstream semantics).
+    #[default]
+    Pid = OUTER_CONTROLLER_PID,
+    /// 2nd-order linear ADRC with a 3-state ESO (see `barefoc-core`).
+    Adrc = OUTER_CONTROLLER_ADRC,
+}
+
+impl OuterControllerMode {
+    /// All canonical variants in ascending discriminant order.
+    pub const ALL: &'static [OuterControllerMode] = &[Self::Pid, Self::Adrc];
+
+    /// Canonical lowercase INI identifier string.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pid => "pid",
+            Self::Adrc => "adrc",
+        }
+    }
+
+    /// Parse from a case-insensitive INI/CLI string (`pid`, `adrc`).
+    pub fn from_str_name(s: &str) -> Option<Self> {
+        let t = s.trim();
+        if t.eq_ignore_ascii_case("pid") {
+            Some(Self::Pid)
+        } else if t.eq_ignore_ascii_case("adrc") {
+            Some(Self::Adrc)
+        } else {
+            None
+        }
+    }
+}
+
+impl TryFrom<u8> for OuterControllerMode {
+    type Error = u8;
+
+    fn try_from(val: u8) -> Result<Self, Self::Error> {
+        match val {
+            OUTER_CONTROLLER_PID => Ok(Self::Pid),
+            OUTER_CONTROLLER_ADRC => Ok(Self::Adrc),
+            other => Err(other),
+        }
+    }
+}
+
+/// Return the MultiBus register offset for `OuterController{slot}Mode` (`0..4`).
+#[inline]
+pub const fn reg_outer_controller_mode(slot: usize) -> Option<usize> {
+    match slot {
+        0 => Some(REG_OUTER_CONTROLLER0_MODE),
+        1 => Some(REG_OUTER_CONTROLLER1_MODE),
+        2 => Some(REG_OUTER_CONTROLLER2_MODE),
+        3 => Some(REG_OUTER_CONTROLLER3_MODE),
+        _ => None,
+    }
+}
+
+/// Return the base MultiBus register offset of joint `slot`'s ADRC gain
+/// block (`0x268 + 16·slot`, `0..4`).
+#[inline]
+pub const fn reg_adrc_joint_base(slot: usize) -> Option<usize> {
+    match slot {
+        0..=3 => Some(REG_ADRC_JOINT0_BASE + slot * REG_ADRC_JOINT_STRIDE),
+        _ => None,
+    }
+}
+
+/// Return the `AdrcOmegaC` (`f32`, rad/s) register offset for joint `slot`.
+#[inline]
+pub const fn reg_adrc_omega_c(slot: usize) -> Option<usize> {
+    match reg_adrc_joint_base(slot) {
+        Some(base) => Some(base),
+        None => None,
+    }
+}
+
+/// Return the `AdrcOmegaO` (`f32`, rad/s) register offset for joint `slot`.
+#[inline]
+pub const fn reg_adrc_omega_o(slot: usize) -> Option<usize> {
+    match reg_adrc_joint_base(slot) {
+        Some(base) => Some(base + 0x04),
+        None => None,
+    }
+}
+
+/// Return the `AdrcB0` (`f32` nominal control gain) register offset for
+/// joint `slot`.
+#[inline]
+pub const fn reg_adrc_b0(slot: usize) -> Option<usize> {
+    match reg_adrc_joint_base(slot) {
+        Some(base) => Some(base + 0x08),
+        None => None,
+    }
+}
+
+/// Return the `AdrcLimit` (`f32`, symmetric output clamp; `0` = unlimited)
+/// register offset for joint `slot`.
+#[inline]
+pub const fn reg_adrc_limit(slot: usize) -> Option<usize> {
+    match reg_adrc_joint_base(slot) {
+        Some(base) => Some(base + 0x0C),
+        None => None,
+    }
+}
+
+/// Default ADRC controller bandwidth `ωc` (rad/s).
+pub const DEFAULT_ADRC_OMEGA_C: f32 = 15.0;
+/// Default ADRC observer bandwidth `ωo` (rad/s). Conservative for a 1 kHz
+/// outer loop (`β3 = ωo³` amplifies encoder quantization noise above
+/// ~120 rad/s — guidance, not a hard window edge).
+pub const DEFAULT_ADRC_OMEGA_O: f32 = 60.0;
+/// Default nominal control gain `b0`.
+pub const DEFAULT_ADRC_B0: f32 = 1.0;
+/// Default symmetric ADRC output limit (command units, `0` = unlimited).
+pub const DEFAULT_ADRC_LIMIT: f32 = 50.0;
+
+/// Largest `ωc` accepted by the transactional apply validator (rad/s).
+pub const ADRC_OMEGA_C_MAX: f32 = 1000.0;
+/// Largest `ωo` accepted by the transactional apply validator (rad/s).
+pub const ADRC_OMEGA_O_MAX: f32 = 2000.0;
+/// Largest `b0` accepted by the transactional apply validator.
+pub const ADRC_B0_MAX: f32 = 1_000_000.0;
+
+/// Transactional validity envelope for one joint's ADRC tuning: all values
+/// finite, `ωc ∈ (0, ADRC_OMEGA_C_MAX]`, `ωo ∈ (0, ADRC_OMEGA_O_MAX]`,
+/// `b0 ∈ (0, ADRC_B0_MAX]`, and `limit >= 0` (`0` = unlimited). Used by
+/// `ControlTable::validate_config` so an invalid candidate apply is
+/// rejected as a whole (generation unchanged).
+pub fn adrc_params_valid(omega_c: f32, omega_o: f32, b0: f32, limit: f32) -> bool {
+    omega_c.is_finite()
+        && omega_c > 0.0
+        && omega_c <= ADRC_OMEGA_C_MAX
+        && omega_o.is_finite()
+        && omega_o > 0.0
+        && omega_o <= ADRC_OMEGA_O_MAX
+        && b0.is_finite()
+        && b0 > 0.0
+        && b0 <= ADRC_B0_MAX
+        && limit.is_finite()
+        && limit >= 0.0
+}
+
+/// Per-joint ADRC convenience aliases (joint 0).
+pub const REG_JOINT0_ADRC_OMEGA_C: usize = REG_ADRC_JOINT0_BASE;
+/// Per-joint ADRC convenience aliases (joint 0, `ωo`).
+pub const REG_JOINT0_ADRC_OMEGA_O: usize = REG_ADRC_JOINT0_BASE + 0x04;
+/// Per-joint ADRC convenience aliases (joint 0, `b0`).
+pub const REG_JOINT0_ADRC_B0: usize = REG_ADRC_JOINT0_BASE + 0x08;
+/// Per-joint ADRC convenience aliases (joint 0, limit).
+pub const REG_JOINT0_ADRC_LIMIT: usize = REG_ADRC_JOINT0_BASE + 0x0C;
+/// Per-joint ADRC convenience aliases (joint 1, `ωc`).
+pub const REG_JOINT1_ADRC_OMEGA_C: usize = REG_ADRC_JOINT0_BASE + 0x10;
+/// Per-joint ADRC convenience aliases (joint 1, `ωo`).
+pub const REG_JOINT1_ADRC_OMEGA_O: usize = REG_ADRC_JOINT0_BASE + 0x14;
+/// Per-joint ADRC convenience aliases (joint 1, `b0`).
+pub const REG_JOINT1_ADRC_B0: usize = REG_ADRC_JOINT0_BASE + 0x18;
+/// Per-joint ADRC convenience aliases (joint 1, limit).
+pub const REG_JOINT1_ADRC_LIMIT: usize = REG_ADRC_JOINT0_BASE + 0x1C;
+/// Per-joint ADRC convenience aliases (joint 2, `ωc`).
+pub const REG_JOINT2_ADRC_OMEGA_C: usize = REG_ADRC_JOINT0_BASE + 0x20;
+/// Per-joint ADRC convenience aliases (joint 2, `ωo`).
+pub const REG_JOINT2_ADRC_OMEGA_O: usize = REG_ADRC_JOINT0_BASE + 0x24;
+/// Per-joint ADRC convenience aliases (joint 2, `b0`).
+pub const REG_JOINT2_ADRC_B0: usize = REG_ADRC_JOINT0_BASE + 0x28;
+/// Per-joint ADRC convenience aliases (joint 2, limit).
+pub const REG_JOINT2_ADRC_LIMIT: usize = REG_ADRC_JOINT0_BASE + 0x2C;
+/// Per-joint ADRC convenience aliases (joint 3, `ωc`).
+pub const REG_JOINT3_ADRC_OMEGA_C: usize = REG_ADRC_JOINT0_BASE + 0x30;
+/// Per-joint ADRC convenience aliases (joint 3, `ωo`).
+pub const REG_JOINT3_ADRC_OMEGA_O: usize = REG_ADRC_JOINT0_BASE + 0x34;
+/// Per-joint ADRC convenience aliases (joint 3, `b0`).
+pub const REG_JOINT3_ADRC_B0: usize = REG_ADRC_JOINT0_BASE + 0x38;
+/// Per-joint ADRC convenience aliases (joint 3, limit).
+pub const REG_JOINT3_ADRC_LIMIT: usize = REG_ADRC_JOINT0_BASE + 0x3C;
+
 /// Return the EEPROM byte offset for sensor slot `slot` (`0..4`) `SensorBusAddr`.
 pub const fn reg_sensor_bus_addr(slot: usize) -> Option<usize> {
     match slot {
@@ -1535,6 +1761,26 @@ pub mod bus {
         super::REG_DRIVER2_HALF_BRIDGE_COUNT as u16;
     pub const REG_DRIVER3_HALF_BRIDGE_COUNT: u16 =
         super::REG_DRIVER3_HALF_BRIDGE_COUNT as u16;
+    pub const REG_OUTER_CONTROLLER0_MODE: u16 = super::REG_OUTER_CONTROLLER0_MODE as u16;
+    pub const REG_OUTER_CONTROLLER1_MODE: u16 = super::REG_OUTER_CONTROLLER1_MODE as u16;
+    pub const REG_OUTER_CONTROLLER2_MODE: u16 = super::REG_OUTER_CONTROLLER2_MODE as u16;
+    pub const REG_OUTER_CONTROLLER3_MODE: u16 = super::REG_OUTER_CONTROLLER3_MODE as u16;
+    pub const REG_JOINT0_ADRC_OMEGA_C: u16 = super::REG_JOINT0_ADRC_OMEGA_C as u16;
+    pub const REG_JOINT0_ADRC_OMEGA_O: u16 = super::REG_JOINT0_ADRC_OMEGA_O as u16;
+    pub const REG_JOINT0_ADRC_B0: u16 = super::REG_JOINT0_ADRC_B0 as u16;
+    pub const REG_JOINT0_ADRC_LIMIT: u16 = super::REG_JOINT0_ADRC_LIMIT as u16;
+    pub const REG_JOINT1_ADRC_OMEGA_C: u16 = super::REG_JOINT1_ADRC_OMEGA_C as u16;
+    pub const REG_JOINT1_ADRC_OMEGA_O: u16 = super::REG_JOINT1_ADRC_OMEGA_O as u16;
+    pub const REG_JOINT1_ADRC_B0: u16 = super::REG_JOINT1_ADRC_B0 as u16;
+    pub const REG_JOINT1_ADRC_LIMIT: u16 = super::REG_JOINT1_ADRC_LIMIT as u16;
+    pub const REG_JOINT2_ADRC_OMEGA_C: u16 = super::REG_JOINT2_ADRC_OMEGA_C as u16;
+    pub const REG_JOINT2_ADRC_OMEGA_O: u16 = super::REG_JOINT2_ADRC_OMEGA_O as u16;
+    pub const REG_JOINT2_ADRC_B0: u16 = super::REG_JOINT2_ADRC_B0 as u16;
+    pub const REG_JOINT2_ADRC_LIMIT: u16 = super::REG_JOINT2_ADRC_LIMIT as u16;
+    pub const REG_JOINT3_ADRC_OMEGA_C: u16 = super::REG_JOINT3_ADRC_OMEGA_C as u16;
+    pub const REG_JOINT3_ADRC_OMEGA_O: u16 = super::REG_JOINT3_ADRC_OMEGA_O as u16;
+    pub const REG_JOINT3_ADRC_B0: u16 = super::REG_JOINT3_ADRC_B0 as u16;
+    pub const REG_JOINT3_ADRC_LIMIT: u16 = super::REG_JOINT3_ADRC_LIMIT as u16;
     pub const REG_CALIB_CMD: u16 = super::REG_CALIB_CMD as u16;
     pub const REG_CMD_APPLY_CONFIG: u16 = super::REG_CMD_APPLY_CONFIG as u16;
     pub const CMD_APPLY_CONFIG_REG: u16 = super::CMD_APPLY_CONFIG_REG as u16;
@@ -1734,6 +1980,26 @@ pub mod offsets {
     pub const REG_DRIVER1_HALF_BRIDGE_COUNT: usize = super::REG_DRIVER1_HALF_BRIDGE_COUNT;
     pub const REG_DRIVER2_HALF_BRIDGE_COUNT: usize = super::REG_DRIVER2_HALF_BRIDGE_COUNT;
     pub const REG_DRIVER3_HALF_BRIDGE_COUNT: usize = super::REG_DRIVER3_HALF_BRIDGE_COUNT;
+    pub const REG_OUTER_CONTROLLER0_MODE: usize = super::REG_OUTER_CONTROLLER0_MODE;
+    pub const REG_OUTER_CONTROLLER1_MODE: usize = super::REG_OUTER_CONTROLLER1_MODE;
+    pub const REG_OUTER_CONTROLLER2_MODE: usize = super::REG_OUTER_CONTROLLER2_MODE;
+    pub const REG_OUTER_CONTROLLER3_MODE: usize = super::REG_OUTER_CONTROLLER3_MODE;
+    pub const REG_JOINT0_ADRC_OMEGA_C: usize = super::REG_JOINT0_ADRC_OMEGA_C;
+    pub const REG_JOINT0_ADRC_OMEGA_O: usize = super::REG_JOINT0_ADRC_OMEGA_O;
+    pub const REG_JOINT0_ADRC_B0: usize = super::REG_JOINT0_ADRC_B0;
+    pub const REG_JOINT0_ADRC_LIMIT: usize = super::REG_JOINT0_ADRC_LIMIT;
+    pub const REG_JOINT1_ADRC_OMEGA_C: usize = super::REG_JOINT1_ADRC_OMEGA_C;
+    pub const REG_JOINT1_ADRC_OMEGA_O: usize = super::REG_JOINT1_ADRC_OMEGA_O;
+    pub const REG_JOINT1_ADRC_B0: usize = super::REG_JOINT1_ADRC_B0;
+    pub const REG_JOINT1_ADRC_LIMIT: usize = super::REG_JOINT1_ADRC_LIMIT;
+    pub const REG_JOINT2_ADRC_OMEGA_C: usize = super::REG_JOINT2_ADRC_OMEGA_C;
+    pub const REG_JOINT2_ADRC_OMEGA_O: usize = super::REG_JOINT2_ADRC_OMEGA_O;
+    pub const REG_JOINT2_ADRC_B0: usize = super::REG_JOINT2_ADRC_B0;
+    pub const REG_JOINT2_ADRC_LIMIT: usize = super::REG_JOINT2_ADRC_LIMIT;
+    pub const REG_JOINT3_ADRC_OMEGA_C: usize = super::REG_JOINT3_ADRC_OMEGA_C;
+    pub const REG_JOINT3_ADRC_OMEGA_O: usize = super::REG_JOINT3_ADRC_OMEGA_O;
+    pub const REG_JOINT3_ADRC_B0: usize = super::REG_JOINT3_ADRC_B0;
+    pub const REG_JOINT3_ADRC_LIMIT: usize = super::REG_JOINT3_ADRC_LIMIT;
     pub const REG_CALIB_CMD: usize = super::REG_CALIB_CMD;
     pub const REG_CMD_APPLY_CONFIG: usize = super::REG_CMD_APPLY_CONFIG;
     pub const CMD_APPLY_CONFIG_REG: usize = super::CMD_APPLY_CONFIG_REG;
@@ -1980,5 +2246,107 @@ mod tests {
         // Extended driver space must not collide with sensor masks/map.
         assert!(REG_DRIVER0_CAPABLE_MOTOR_MASK > REG_SENSOR_MAP + 4);
         assert!(REG_DRIVER0_HALF_BRIDGE_COUNT > REG_DRIVER3_CAPABLE_MOTOR_MASK + 2);
+    }
+
+    #[test]
+    fn adrc_registers_occupy_free_extended_space_only() {
+        // No renumbering: the ADRC block starts right after the driver
+        // half-bridge counts (0x260..0x263) and its byte ranges are
+        // pairwise disjoint from every previously allocated extended
+        // register (sensor masks 0x230.., sensor map 0x248, driver
+        // masks 0x250.., half-bridge counts 0x260..).
+        assert_eq!(REG_OUTER_CONTROLLER0_MODE, 0x264);
+        assert_eq!(REG_ADRC_JOINT0_BASE, 0x268);
+        assert_eq!(CONTROL_TABLE_EXTENDED_SIZE, 0x2A8);
+        assert!(REG_OUTER_CONTROLLER0_MODE > REG_DRIVER3_HALF_BRIDGE_COUNT);
+
+        // (start, exclusive_end) of every extended allocation.
+        let prior: [(usize, usize); 10] = [
+            (REG_SENSOR0_SUPPORTED_MASK, REG_SENSOR0_SUPPORTED_MASK + 2),
+            (REG_SENSOR1_SUPPORTED_MASK, REG_SENSOR1_SUPPORTED_MASK + 2),
+            (REG_SENSOR2_SUPPORTED_MASK, REG_SENSOR2_SUPPORTED_MASK + 2),
+            (REG_SENSOR3_SUPPORTED_MASK, REG_SENSOR3_SUPPORTED_MASK + 2),
+            (REG_SENSOR_MAP, REG_SENSOR_MAP + 4),
+            (REG_DRIVER0_CAPABLE_MOTOR_MASK, REG_DRIVER0_CAPABLE_MOTOR_MASK + 2),
+            (REG_DRIVER1_CAPABLE_MOTOR_MASK, REG_DRIVER1_CAPABLE_MOTOR_MASK + 2),
+            (REG_DRIVER2_CAPABLE_MOTOR_MASK, REG_DRIVER2_CAPABLE_MOTOR_MASK + 2),
+            (REG_DRIVER3_CAPABLE_MOTOR_MASK, REG_DRIVER3_CAPABLE_MOTOR_MASK + 2),
+            (REG_DRIVER0_HALF_BRIDGE_COUNT, REG_DRIVER3_HALF_BRIDGE_COUNT + 1),
+        ];
+        let disjoint = |a: (usize, usize), b: (usize, usize)| a.1 <= b.0 || b.1 <= a.0;
+
+        let mut adrc: [(usize, usize); 20] = [(0, 0); 20];
+        let mut n = 0;
+        for slot in 0..4 {
+            let mode = reg_outer_controller_mode(slot).unwrap();
+            adrc[n] = (mode, mode + 1);
+            n += 1;
+            for off in [
+                reg_adrc_omega_c(slot).unwrap(),
+                reg_adrc_omega_o(slot).unwrap(),
+                reg_adrc_b0(slot).unwrap(),
+                reg_adrc_limit(slot).unwrap(),
+            ] {
+                adrc[n] = (off, off + 4);
+                n += 1;
+            }
+        }
+        assert_eq!(n, 20);
+        for (i, &a) in adrc.iter().enumerate() {
+            assert!(a.0 >= CONTROL_TABLE_SIZE, "ADRC reg {a:?} inside the 512B table");
+            assert!(a.1 <= CONTROL_TABLE_EXTENDED_SIZE);
+            for &p in &prior {
+                assert!(disjoint(a, p), "ADRC range {a:?} overlaps prior extended {p:?}");
+            }
+            for &b in adrc.iter().skip(i + 1) {
+                assert!(disjoint(a, b), "ADRC ranges {a:?} and {b:?} overlap");
+            }
+        }
+        // Slot helpers tile the block exactly and reject slot 4.
+        assert_eq!(reg_outer_controller_mode(3), Some(0x267));
+        assert_eq!(reg_adrc_joint_base(3), Some(0x298));
+        assert_eq!(reg_adrc_limit(3).unwrap() + 4, CONTROL_TABLE_EXTENDED_SIZE);
+        assert_eq!(reg_outer_controller_mode(4), None);
+        assert_eq!(reg_adrc_omega_c(4), None);
+        assert_eq!(reg_adrc_omega_o(4), None);
+        assert_eq!(reg_adrc_b0(4), None);
+        assert_eq!(reg_adrc_limit(4), None);
+        // Named aliases and bus/offsets mirrors agree.
+        assert_eq!(REG_JOINT3_ADRC_LIMIT + 4, CONTROL_TABLE_EXTENDED_SIZE);
+        assert_eq!(bus::REG_JOINT0_ADRC_OMEGA_C, REG_JOINT0_ADRC_OMEGA_C as u16);
+        assert_eq!(offsets::REG_OUTER_CONTROLLER2_MODE, REG_OUTER_CONTROLLER2_MODE);
+    }
+
+    #[test]
+    fn outer_controller_mode_enum_and_adrc_validity_window() {
+        assert_eq!(OuterControllerMode::Pid as u8, OUTER_CONTROLLER_PID);
+        assert_eq!(OuterControllerMode::Adrc as u8, OUTER_CONTROLLER_ADRC);
+        assert_eq!(OuterControllerMode::default(), OuterControllerMode::Pid);
+        for mode in OuterControllerMode::ALL {
+            assert_eq!(OuterControllerMode::try_from(*mode as u8), Ok(*mode));
+            assert_eq!(OuterControllerMode::from_str_name(mode.as_str()), Some(*mode));
+        }
+        assert_eq!(OuterControllerMode::from_str_name("ADRC"), Some(OuterControllerMode::Adrc));
+        assert_eq!(OuterControllerMode::try_from(2), Err(2));
+
+        assert!(adrc_params_valid(
+            DEFAULT_ADRC_OMEGA_C,
+            DEFAULT_ADRC_OMEGA_O,
+            DEFAULT_ADRC_B0,
+            DEFAULT_ADRC_LIMIT
+        ));
+        assert!(adrc_params_valid(15.0, 60.0, 1.0, 0.0), "limit 0 = unlimited");
+        assert!(!adrc_params_valid(0.0, 60.0, 1.0, 0.0));
+        assert!(!adrc_params_valid(-15.0, 60.0, 1.0, 0.0));
+        assert!(!adrc_params_valid(15.0, 0.0, 1.0, 0.0));
+        assert!(!adrc_params_valid(15.0, 60.0, 0.0, 0.0));
+        assert!(!adrc_params_valid(15.0, 60.0, -1.0, 0.0));
+        assert!(!adrc_params_valid(f32::NAN, 60.0, 1.0, 0.0));
+        assert!(!adrc_params_valid(15.0, f32::INFINITY, 1.0, 0.0));
+        assert!(!adrc_params_valid(15.0, 60.0, 1.0, -0.5));
+        assert!(!adrc_params_valid(ADRC_OMEGA_C_MAX + 1.0, 60.0, 1.0, 0.0));
+        assert!(!adrc_params_valid(15.0, ADRC_OMEGA_O_MAX + 1.0, 1.0, 0.0));
+        assert!(!adrc_params_valid(15.0, 60.0, ADRC_B0_MAX + 1.0, 0.0));
+        assert!(adrc_params_valid(ADRC_OMEGA_C_MAX, ADRC_OMEGA_O_MAX, ADRC_B0_MAX, 0.0));
     }
 }
