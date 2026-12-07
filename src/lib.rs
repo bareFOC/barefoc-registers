@@ -432,8 +432,13 @@ pub const fn reg_sensor_bus_addr(slot: usize) -> Option<usize> {
 // Volatile RAM area (`0xE0..0x17F`)
 // ---------------------------------------------------------------------------
 pub const REG_SECONDARY_ID: usize = 0xE1;
-// 0xE0 and 0xE2 are `(reserved)` in the control-table memory map; 0xE2 formerly
-// exposed the removed `TopologyPreset` register and is intentionally unexposed.
+// 0xE0 formerly held the legacy OperatingMode register (moved to 0x12D) and
+// was `(reserved)`; it now hosts the transactional apply trigger below.
+// 0xE2 remains `(reserved)`: it formerly exposed the removed
+// `TopologyPreset` register and is intentionally unexposed.
+pub const REG_CMD_APPLY_CONFIG: usize = 0xE0;
+/// Alias for [`REG_CMD_APPLY_CONFIG`].
+pub const CMD_APPLY_CONFIG_REG: usize = REG_CMD_APPLY_CONFIG;
 /// Kinematics coupling bitmask (`u8`, R/W, default `0x00`):
 /// `0x01` `(0,1)`, `0x02` `(2,3)`, `0x04` `(1,2)`, `0x08` `(0,2)`,
 /// `0x10` `(0,3)`, `0x20` `(1,3)` as 2-DOF joints.
@@ -574,6 +579,16 @@ pub const REG_FAULT_HISTORY: usize = 0x1E8;
 pub const REG_FAULT_HISTORY_END: usize = 0x1F8;
 /// Equipped-peripheral capability bitmask (`0x1F8`, u32, read-only).
 pub const REG_HARDWARE_CAPABILITIES: usize = 0x1F8;
+/// Applied-config generation counter (`0x1FC`, u32, read-only).
+///
+/// Occupies the previously reserved tail `0x1FC..0x1FF` — no existing
+/// register moves. Firmware increments it by one on every successful
+/// transactional [`CMD_APPLY_CONFIG`] commit (see `ControlTable::apply_config`
+/// in barefoc-core); host tooling may poll it to confirm an apply landed
+/// and runners may key derived-config rebuilds off generation changes.
+pub const REG_CONFIG_GENERATION: usize = 0x1FC;
+/// Byte length of [`REG_CONFIG_GENERATION`] (`u32`).
+pub const CONFIG_GENERATION_LEN: usize = 4;
 /// Number of 4-byte records held in [`REG_FAULT_HISTORY`].
 pub const FAULT_HISTORY_SLOTS: usize = 4;
 /// Byte width of one [`REG_FAULT_HISTORY`] record.
@@ -703,6 +718,12 @@ pub const CMD_REBOOT_BOOTLOADER: u8 = 0xF0;
 pub const CMD_SAVE_CONFIG: u8 = 0x55;
 /// Trigger value written to [`REG_SAVE_CONFIG_CMD`] (`0x123`) to restore hardcoded factory defaults.
 pub const CMD_FACTORY_RESET: u8 = 0xAA;
+/// Trigger value written to [`REG_CMD_APPLY_CONFIG`] (`0xE0`) to request a
+/// transactional apply: firmware validates the staged table and, only on
+/// success, commits it atomically at the next safe tick boundary and
+/// increments [`REG_CONFIG_GENERATION`]. Distinct from
+/// [`CMD_SAVE_CONFIG`] (Flash persistence), which remains unchanged.
+pub const CMD_APPLY_CONFIG: u8 = 0x01;
 
 /// Trigger electrical alignment (ALIGN) and auto-commit to Flash.
 pub const CMD_CALIB_ALIGN: u8 = 0x01;
@@ -1011,6 +1032,127 @@ impl CommandBlock {
     }
 }
 
+/// A contiguous register span transferrable in a single burst read/write
+/// (`INST_READ` / `INST_WRITE` / `SYNC_WRITE` payload).
+///
+/// Burst blocks only *group existing contiguous registers* — every block
+/// offset/length below was verified against the pre-existing memory map,
+/// so no register offset is renumbered by this change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BurstBlock {
+    /// Human-readable block identifier (log/diagnostic use).
+    pub name: &'static str,
+    /// First register byte offset (`u16` wire address domain).
+    pub offset: u16,
+    /// Span length in bytes.
+    pub len: u16,
+}
+
+impl BurstBlock {
+    /// Exclusive end offset (`offset + len`).
+    pub const fn end(self) -> u16 {
+        self.offset + self.len
+    }
+
+    /// Whether `[offset, offset+len)` lies inside the 512-byte table.
+    pub const fn is_valid(self) -> bool {
+        (self.offset as usize) + (self.len as usize) <= CONTROL_TABLE_SIZE && self.len > 0
+    }
+
+    /// Whether absolute register `reg` lies inside this block.
+    pub const fn contains(self, reg: u16) -> bool {
+        reg >= self.offset && reg < self.end()
+    }
+
+    /// Block-relative index of absolute register `reg`, if contained.
+    pub const fn relative_offset(self, reg: u16) -> Option<u16> {
+        if self.contains(reg) {
+            Some(reg - self.offset)
+        } else {
+            None
+        }
+    }
+}
+
+/// Identity/system span `0x00..0x20`: model, versions, hardware UID, node
+/// id, command bytes, board node id, board name.
+pub const BURST_BLOCK_SYSTEM: BurstBlock = BurstBlock {
+    name: "system",
+    offset: REG_MODEL_NUMBER as u16,
+    len: 0x20,
+};
+
+/// Sensor/joint runtime-profile span `0x20..0x60`: joint addresses,
+/// calibration voltage/valid, kinematics velocity gain, per-slot sensor
+/// bus addresses, sensor range/averaging/CRC/tempco/read-mode/gain block,
+/// sensor bus frequency, and PWM frequency. Covers every non-motor-bank
+/// runtime-profile register written by bareConfig INI restore.
+pub const BURST_BLOCK_SENSOR_BUS: BurstBlock = BurstBlock {
+    name: "sensor_bus",
+    offset: REG_JOINT0_ADDR as u16,
+    len: 0x40,
+};
+
+/// Whole 4-motor bank span `0x60..0xE0` (4 × 32-byte slots).
+pub const BURST_BLOCK_MOTOR_BANK: BurstBlock = BurstBlock {
+    name: "motor_bank",
+    offset: MOTOR_BANK_START as u16,
+    len: (4 * MOTOR_SLOT_SIZE) as u16,
+};
+
+/// Single 32-byte motor slot span within [`BURST_BLOCK_MOTOR_BANK`].
+pub const fn burst_block_motor(slot: usize) -> Option<BurstBlock> {
+    match slot {
+        0..=3 => Some(BurstBlock {
+            name: "motor_slot",
+            offset: (MOTOR_BANK_START + slot * MOTOR_SLOT_SIZE) as u16,
+            len: MOTOR_SLOT_SIZE as u16,
+        }),
+        _ => None,
+    }
+}
+
+/// Limits/gains span `0xE3..0x120`: coupling mask, homing offset, current/
+/// acceleration/velocity/position/voltage/temperature limits, bus-voltage
+/// window, and position/velocity/current PID gains.
+pub const BURST_BLOCK_LIMITS_GAINS: BurstBlock = BurstBlock {
+    name: "limits_gains",
+    offset: REG_COUPLING_MASK as u16,
+    len: (REG_LED - REG_COUPLING_MASK) as u16,
+};
+
+/// Hot-path command span [`REG_COMMAND_BLOCK`] (`0x12C`, 16 bytes).
+pub const BURST_BLOCK_COMMAND: BurstBlock = BurstBlock {
+    name: "command",
+    offset: REG_COMMAND_BLOCK as u16,
+    len: COMMAND_BLOCK_LEN as u16,
+};
+
+/// Telemetry span `0x140..0x16A`: error status through multi-turn angle.
+pub const BURST_BLOCK_TELEMETRY: BurstBlock = BurstBlock {
+    name: "telemetry",
+    offset: REG_HARDWARE_ERROR_STATUS as u16,
+    len: (REG_PRESENT_TEMP_MCU - REG_HARDWARE_ERROR_STATUS) as u16,
+};
+
+/// Applied-generation span ([`REG_CONFIG_GENERATION`], 4 bytes) for host polling.
+pub const BURST_BLOCK_CONFIG_GENERATION: BurstBlock = BurstBlock {
+    name: "config_generation",
+    offset: REG_CONFIG_GENERATION as u16,
+    len: CONFIG_GENERATION_LEN as u16,
+};
+
+/// The three contiguous spans carrying a full runtime INI profile:
+/// sensor/bus/joint profile, motor bank, and limits/gains. Writing these
+/// (read-modify-write to preserve foreign bytes) plus a
+/// [`CMD_APPLY_CONFIG`] trigger replaces the previous 30+ single-register
+/// writes during bareConfig connect/backup/restore.
+pub const RUNTIME_PROFILE_BURST_BLOCKS: &[BurstBlock] = &[
+    BURST_BLOCK_SENSOR_BUS,
+    BURST_BLOCK_MOTOR_BANK,
+    BURST_BLOCK_LIMITS_GAINS,
+];
+
 /// `u16` wire addresses for host-side master and workbench SDKs.
 pub mod bus {
     pub const REG_MODEL_NUMBER: u16 = super::REG_MODEL_NUMBER as u16;
@@ -1177,6 +1319,9 @@ pub mod bus {
     pub const REG_SENSOR3_SUPPORTED_MASK: u16 = super::REG_SENSOR3_SUPPORTED_MASK as u16;
     pub const REG_SENSOR_MAP: u16 = super::REG_SENSOR_MAP as u16;
     pub const REG_CALIB_CMD: u16 = super::REG_CALIB_CMD as u16;
+    pub const REG_CMD_APPLY_CONFIG: u16 = super::REG_CMD_APPLY_CONFIG as u16;
+    pub const CMD_APPLY_CONFIG_REG: u16 = super::CMD_APPLY_CONFIG_REG as u16;
+    pub const REG_CONFIG_GENERATION: u16 = super::REG_CONFIG_GENERATION as u16;
 }
 
 /// `usize` byte offsets for firmware `[u8; CONTROL_TABLE_SIZE]` tables.
@@ -1361,6 +1506,9 @@ pub mod offsets {
     pub const REG_SENSOR3_SUPPORTED_MASK: usize = super::REG_SENSOR3_SUPPORTED_MASK;
     pub const REG_SENSOR_MAP: usize = super::REG_SENSOR_MAP;
     pub const REG_CALIB_CMD: usize = super::REG_CALIB_CMD;
+    pub const REG_CMD_APPLY_CONFIG: usize = super::REG_CMD_APPLY_CONFIG;
+    pub const CMD_APPLY_CONFIG_REG: usize = super::CMD_APPLY_CONFIG_REG;
+    pub const REG_CONFIG_GENERATION: usize = super::REG_CONFIG_GENERATION;
 }
 
 #[cfg(test)]
@@ -1442,5 +1590,95 @@ mod tests {
             let code = encode_scan_freq_hz(freq);
             assert_eq!(decode_scan_freq_hz(code), freq);
         }
+    }
+
+    #[test]
+    fn apply_config_registers_occupy_reserved_space_only() {
+        // No renumbering: generation sits in the reserved 0x1FC tail, the
+        // apply trigger on the formerly reserved 0xE0 byte, and neither
+        // overlaps any pre-existing named register.
+        assert_eq!(REG_CONFIG_GENERATION, 0x1FC);
+        assert_eq!(REG_CONFIG_GENERATION + CONFIG_GENERATION_LEN, CONTROL_TABLE_SIZE);
+        assert_eq!(REG_CMD_APPLY_CONFIG, 0xE0);
+        assert_eq!(CMD_APPLY_CONFIG, 0x01);
+        assert!(REG_CONFIG_GENERATION > REG_HARDWARE_CAPABILITIES + 4 - 1);
+        assert_eq!(bus::REG_CONFIG_GENERATION, REG_CONFIG_GENERATION as u16);
+        assert_eq!(bus::REG_CMD_APPLY_CONFIG, REG_CMD_APPLY_CONFIG as u16);
+        assert_eq!(offsets::REG_CONFIG_GENERATION, REG_CONFIG_GENERATION);
+        assert_eq!(offsets::REG_CMD_APPLY_CONFIG, REG_CMD_APPLY_CONFIG);
+    }
+
+    #[test]
+    fn burst_blocks_are_valid_and_profile_blocks_cover_profile_registers() {
+        for block in [
+            BURST_BLOCK_SYSTEM,
+            BURST_BLOCK_SENSOR_BUS,
+            BURST_BLOCK_MOTOR_BANK,
+            BURST_BLOCK_LIMITS_GAINS,
+            BURST_BLOCK_COMMAND,
+            BURST_BLOCK_TELEMETRY,
+            BURST_BLOCK_CONFIG_GENERATION,
+        ] {
+            assert!(block.is_valid(), "{} must lie inside the table", block.name);
+        }
+        // Exact spans against the pre-existing map (no renumbering).
+        assert_eq!((BURST_BLOCK_SYSTEM.offset, BURST_BLOCK_SYSTEM.len), (0x00, 0x20));
+        assert_eq!((BURST_BLOCK_SENSOR_BUS.offset, BURST_BLOCK_SENSOR_BUS.len), (0x20, 0x40));
+        assert_eq!((BURST_BLOCK_MOTOR_BANK.offset, BURST_BLOCK_MOTOR_BANK.len), (0x60, 0x80));
+        assert_eq!(
+            (BURST_BLOCK_LIMITS_GAINS.offset, BURST_BLOCK_LIMITS_GAINS.len),
+            (0xE3, 0x3D)
+        );
+        assert_eq!((BURST_BLOCK_COMMAND.offset, BURST_BLOCK_COMMAND.len), (0x12C, 16));
+        assert_eq!(
+            (BURST_BLOCK_TELEMETRY.offset, BURST_BLOCK_TELEMETRY.len),
+            (0x140, 0x2A)
+        );
+
+        // Per-motor sub-blocks tile the bank exactly.
+        for slot in 0..4 {
+            let block = burst_block_motor(slot).unwrap();
+            assert_eq!(block.offset, (MOTOR_BANK_START + slot * MOTOR_SLOT_SIZE) as u16);
+            assert_eq!(block.len, MOTOR_SLOT_SIZE as u16);
+        }
+        assert_eq!(burst_block_motor(4), None);
+
+        // Every register bareConfig INI restore writes is covered by one
+        // of the three profile blocks.
+        let profile_regs: &[usize] = &[
+            REG_JOINT0_ADDR, REG_JOINT1_ADDR, REG_JOINT2_ADDR, REG_JOINT3_ADDR,
+            REG_CALIBRATION_VOLTAGE, REG_CALIBRATION_VALID, REG_KP_VELOCITY,
+            REG_SENSOR0_BUS_ADDR, REG_SENSOR1_BUS_ADDR, REG_SENSOR2_BUS_ADDR,
+            REG_SENSOR3_BUS_ADDR, REG_SENSOR_READ_MODE, REG_SENSOR_GAIN_CHANNEL,
+            REG_SENSOR_GAIN, REG_SENSOR_OFFSET_1, REG_SENSOR_OFFSET_2,
+            REG_SENSOR_BUS_FREQ_HZ, REG_SENSOR_RANGE, REG_SENSOR_AVERAGING,
+            REG_SENSOR_CRC_ENABLE, REG_SENSOR_TEMPCO, REG_PWM_FREQUENCY_HZ,
+            REG_MOTOR0_POLE_PAIRS, REG_SENSOR0_TYPE, REG_SENSOR1_TYPE,
+            REG_SENSOR2_TYPE, REG_SENSOR3_TYPE,
+            REG_COUPLING_MASK, REG_HOMING_OFFSET, REG_CURRENT_LIMIT,
+            REG_VELOCITY_LIMIT, REG_MIN_POSITION_LIMIT, REG_MAX_POSITION_LIMIT,
+            REG_VOLTAGE_LIMIT, REG_POS_P_GAIN, REG_POS_I_GAIN, REG_POS_D_GAIN,
+            REG_VEL_P_GAIN, REG_VEL_I_GAIN,
+        ];
+        for reg in profile_regs {
+            assert!(
+                RUNTIME_PROFILE_BURST_BLOCKS
+                    .iter()
+                    .any(|b| b.contains(*reg as u16)),
+                "register 0x{reg:03X} not covered by a profile burst block"
+            );
+        }
+        // Motor-bank calibration fields (zero angle @+0x0E, direction @+0x12).
+        for slot in 0..4 {
+            let base = (MOTOR_BANK_START + slot * MOTOR_SLOT_SIZE) as u16;
+            assert!(BURST_BLOCK_MOTOR_BANK.contains(base + 0x0E));
+            assert!(BURST_BLOCK_MOTOR_BANK.contains(base + 0x12));
+        }
+        assert_eq!(RUNTIME_PROFILE_BURST_BLOCKS.len(), 3);
+        assert_eq!(
+            BURST_BLOCK_SENSOR_BUS.relative_offset(REG_PWM_FREQUENCY_HZ as u16),
+            Some((REG_PWM_FREQUENCY_HZ - BURST_BLOCK_SENSOR_BUS.offset as usize) as u16)
+        );
+        assert_eq!(BURST_BLOCK_SENSOR_BUS.relative_offset(0x60), None);
     }
 }
