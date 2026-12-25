@@ -497,6 +497,27 @@ impl MotorType {
         MOTOR_TYPE_HALF_BRIDGE_CLAIM[self as usize]
     }
 
+    /// Resolve the default [`MotorType`] for a driver slot from its BSP topology
+    /// string and capability mask (falling back in BLDC -> DC -> Stepper order).
+    pub fn default_for_topology(topology: &str, capable_motor_mask: u16) -> Self {
+        let preferred = if topology.eq_ignore_ascii_case("stepper") {
+            Self::Stepper
+        } else if topology.eq_ignore_ascii_case("h_bridge") {
+            Self::Dc
+        } else {
+            Self::Bldc
+        };
+        if capable_motor_mask & preferred.bit() != 0 {
+            return preferred;
+        }
+        for ty in [Self::Bldc, Self::Dc, Self::Stepper] {
+            if capable_motor_mask & ty.bit() != 0 {
+                return ty;
+            }
+        }
+        Self::None
+    }
+
     /// Canonical lowercase INI identifier string.
     pub const fn as_str(self) -> &'static str {
         match self {
