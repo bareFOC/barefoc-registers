@@ -46,6 +46,11 @@ pub const REG_CALIBRATION_VOLTAGE: usize = 0x24;
 pub const CALIBRATION_VOLTAGE: usize = REG_CALIBRATION_VOLTAGE;
 pub const REG_CALIBRATION_VALID: usize = 0x25;
 pub const CALIBRATION_VALID: usize = REG_CALIBRATION_VALID;
+/// Per-slot TMAG5273 CORDIC angle plane (`u8`: `0=XY`, `1=YZ`, `2=XZ`), EEPROM `0x2C..0x2F`.
+pub const REG_SENSOR0_ANGLE_PLANE: usize = 0x2C;
+pub const REG_SENSOR1_ANGLE_PLANE: usize = 0x2D;
+pub const REG_SENSOR2_ANGLE_PLANE: usize = 0x2E;
+pub const REG_SENSOR3_ANGLE_PLANE: usize = 0x2F;
 pub const REG_JOINT1_ADDR: usize = 0x30;
 pub const REG_JOINT1_NAME: usize = 0x31;
 pub const REG_JOINT2_ADDR: usize = 0x40;
@@ -923,6 +928,17 @@ pub const fn reg_sensor_bus_addr(slot: usize) -> Option<usize> {
     }
 }
 
+/// Return the EEPROM byte offset for sensor slot `slot` (`0..4`) `SensorAnglePlane`.
+pub const fn reg_sensor_angle_plane(slot: usize) -> Option<usize> {
+    match slot {
+        0 => Some(REG_SENSOR0_ANGLE_PLANE),
+        1 => Some(REG_SENSOR1_ANGLE_PLANE),
+        2 => Some(REG_SENSOR2_ANGLE_PLANE),
+        3 => Some(REG_SENSOR3_ANGLE_PLANE),
+        _ => None,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Volatile RAM area (`0xE0..0x17F`)
 // ---------------------------------------------------------------------------
@@ -1102,8 +1118,38 @@ pub const REG_SCAN_SENSOR2: usize = 0x199;
 pub const REG_SCAN_SENSOR3: usize = 0x1C5;
 /// Maximum number of scan result slots in the control table.
 pub const SCAN_SENSOR_SLOTS: usize = 4;
-/// Byte width of each packed scan result slot (`[sensor_type, bus_addr_or_cs, freq_code]`).
+/// Byte width of each packed scan result slot (`[sensor_type, bus_addr_or_cs, freq_and_flags]`).
 pub const SCAN_SENSOR_RECORD_SIZE: usize = 3;
+
+/// Mask for the 6-bit frequency code stored in bits `0..=5` of scan record byte 2.
+pub const SCAN_FREQ_CODE_MASK: u8 = 0x3F;
+/// Bit shift for the 2-bit sensor health flag stored in bits `6..=7` of scan record byte 2.
+pub const SCAN_FLAG_SHIFT: u8 = 6;
+/// Mask for the 2-bit sensor health flag stored in bits `6..=7` of scan record byte 2.
+pub const SCAN_FLAG_MASK: u8 = 0xC0;
+
+/// Sensor scan health flag: responding normally with valid/non-zero readings.
+pub const SCAN_FLAG_LIVE: u8 = 0x00;
+/// Sensor scan health flag: responding, but consecutive raw `[X, Y, Z]` reads are all zero (`0.0 mT`).
+pub const SCAN_FLAG_ZERO_FIELD: u8 = 0x01;
+/// Sensor scan health flag: passed initial probe, but follow-up consecutive read failed (NACK / bus error).
+pub const SCAN_FLAG_UNRESPONSIVE: u8 = 0x02;
+
+/// Pack a frequency (Hz) and 2-bit health flag into scan record byte 2.
+#[inline]
+pub const fn pack_scan_byte2(freq_hz: u32, health_flags: u8) -> u8 {
+    let freq_code = encode_scan_freq_hz(freq_hz) & SCAN_FREQ_CODE_MASK;
+    let flags = (health_flags & 0x03) << SCAN_FLAG_SHIFT;
+    freq_code | flags
+}
+
+/// Unpack scan record byte 2 into `(max_freq_hz, health_flags)`.
+#[inline]
+pub const fn unpack_scan_byte2(byte2: u8) -> (u32, u8) {
+    let freq_hz = decode_scan_freq_hz(byte2 & SCAN_FREQ_CODE_MASK);
+    let flags = (byte2 & SCAN_FLAG_MASK) >> SCAN_FLAG_SHIFT;
+    (freq_hz, flags)
+}
 
 /// Return the RAM byte offset for scan result slot `slot` (`0..4`).
 #[inline]
@@ -1117,7 +1163,7 @@ pub const fn reg_scan_sensor(slot: usize) -> Option<usize> {
     }
 }
 
-/// Encode a bus frequency in Hz into a compact 1-byte code for [`REG_SCAN_SENSOR0`]..[`REG_SCAN_SENSOR3`].
+/// Encode a bus frequency in Hz into a compact 6-bit code (`0..=63`) for [`REG_SCAN_SENSOR0`]..[`REG_SCAN_SENSOR3`].
 #[inline]
 pub const fn encode_scan_freq_hz(freq_hz: u32) -> u8 {
     match freq_hz {
@@ -1130,8 +1176,8 @@ pub const fn encode_scan_freq_hz(freq_hz: u32) -> u8 {
             let steps = freq_hz / 100_000;
             if steps < 10 {
                 10
-            } else if steps > 255 {
-                255
+            } else if steps > (SCAN_FREQ_CODE_MASK as u32) {
+                SCAN_FREQ_CODE_MASK
             } else {
                 steps as u8
             }
@@ -1139,10 +1185,10 @@ pub const fn encode_scan_freq_hz(freq_hz: u32) -> u8 {
     }
 }
 
-/// Decode a compact 1-byte frequency code back to Hz.
+/// Decode a compact 6-bit frequency code (or masked byte 2) back to Hz.
 #[inline]
 pub const fn decode_scan_freq_hz(code: u8) -> u32 {
-    match code {
+    match code & SCAN_FREQ_CODE_MASK {
         0 => 0,
         1 => 50_000,
         2 => 100_000,
@@ -1696,6 +1742,10 @@ pub mod bus {
     pub const REG_SENSOR1_BUS_ADDR: u16 = super::REG_SENSOR1_BUS_ADDR as u16;
     pub const REG_SENSOR2_BUS_ADDR: u16 = super::REG_SENSOR2_BUS_ADDR as u16;
     pub const REG_SENSOR3_BUS_ADDR: u16 = super::REG_SENSOR3_BUS_ADDR as u16;
+    pub const REG_SENSOR0_ANGLE_PLANE: u16 = super::REG_SENSOR0_ANGLE_PLANE as u16;
+    pub const REG_SENSOR1_ANGLE_PLANE: u16 = super::REG_SENSOR1_ANGLE_PLANE as u16;
+    pub const REG_SENSOR2_ANGLE_PLANE: u16 = super::REG_SENSOR2_ANGLE_PLANE as u16;
+    pub const REG_SENSOR3_ANGLE_PLANE: u16 = super::REG_SENSOR3_ANGLE_PLANE as u16;
     pub const REG_SENSOR0_TYPE: u16 = super::REG_SENSOR0_TYPE as u16;
     pub const REG_SENSOR1_TYPE: u16 = super::REG_SENSOR1_TYPE as u16;
     pub const REG_SENSOR2_TYPE: u16 = super::REG_SENSOR2_TYPE as u16;
@@ -1912,6 +1962,10 @@ pub mod offsets {
     pub const REG_SENSOR1_BUS_ADDR: usize = super::REG_SENSOR1_BUS_ADDR;
     pub const REG_SENSOR2_BUS_ADDR: usize = super::REG_SENSOR2_BUS_ADDR;
     pub const REG_SENSOR3_BUS_ADDR: usize = super::REG_SENSOR3_BUS_ADDR;
+    pub const REG_SENSOR0_ANGLE_PLANE: usize = super::REG_SENSOR0_ANGLE_PLANE;
+    pub const REG_SENSOR1_ANGLE_PLANE: usize = super::REG_SENSOR1_ANGLE_PLANE;
+    pub const REG_SENSOR2_ANGLE_PLANE: usize = super::REG_SENSOR2_ANGLE_PLANE;
+    pub const REG_SENSOR3_ANGLE_PLANE: usize = super::REG_SENSOR3_ANGLE_PLANE;
     pub const REG_SENSOR0_TYPE: usize = super::REG_SENSOR0_TYPE;
     pub const REG_SENSOR1_TYPE: usize = super::REG_SENSOR1_TYPE;
     pub const REG_SENSOR2_TYPE: usize = super::REG_SENSOR2_TYPE;
@@ -2162,11 +2216,14 @@ mod tests {
         for slot in 0..4 {
             let ty = reg_sensor_type(slot).unwrap();
             let addr = reg_sensor_bus_addr(slot).unwrap();
+            let plane = reg_sensor_angle_plane(slot).unwrap();
             assert!(ty < EEPROM_AREA_SIZE);
             assert!(addr < EEPROM_AREA_SIZE);
+            assert!(plane < EEPROM_AREA_SIZE);
         }
         assert_eq!(reg_sensor_type(4), None);
         assert_eq!(reg_sensor_bus_addr(4), None);
+        assert_eq!(reg_sensor_angle_plane(4), None);
     }
 
     #[test]
