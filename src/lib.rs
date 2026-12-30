@@ -40,11 +40,21 @@ pub const REG_BOARD_NODE_ID: usize = 0x10;
 pub const REG_BOARD_NAME: usize = 0x11;
 
 // Joint Identity Slots (4x)
+// NOTE: `REG_JOINT{0..3}_NAME` are legacy 3-byte-only EEPROM slots; writing
+// 12..15-byte names directly into `bytes[offset..]` collides with
+// `REG_CALIBRATION_VOLTAGE`/`VALID`, `REG_SENSOR0..3_ANGLE_PLANE`,
+// `REG_SENSOR0..3_BUS_ADDR`, `REG_KP_VELOCITY`, `REG_SENSOR_READ_MODE..OFFSET_1`,
+// and `REG_SENSOR_BUS_FREQ_HZ..TEMPCO`. `ControlTable::joint_name` /
+// `set_joint_name` store full 15-byte names in a dedicated sidecar array
+// instead so these EEPROM registers are never overwritten.
 pub const REG_JOINT0_ADDR: usize = 0x20;
 pub const REG_JOINT0_NAME: usize = 0x21;
 pub const REG_CALIBRATION_VOLTAGE: usize = 0x24;
 pub const CALIBRATION_VOLTAGE: usize = REG_CALIBRATION_VOLTAGE;
-pub const REG_CALIBRATION_VALID: usize = 0x25;
+/// Calibration valid flag (`u8`: `0=invalid`, `1=valid`). Moved from `0x25`
+/// (which collided with byte 1 of `REG_CALIBRATION_VOLTAGE` at `0x24..=0x27`)
+/// to free EEPROM byte `0x28`.
+pub const REG_CALIBRATION_VALID: usize = 0x28;
 pub const CALIBRATION_VALID: usize = REG_CALIBRATION_VALID;
 /// Per-slot TMAG5273 CORDIC angle plane (`u8`: `0=XY`, `1=YZ`, `2=XZ`), EEPROM `0x2C..0x2F`.
 pub const REG_SENSOR0_ANGLE_PLANE: usize = 0x2C;
@@ -2237,10 +2247,12 @@ mod tests {
         }
         assert_eq!(reg_scan_sensor(SCAN_SENSOR_SLOTS), None);
 
-        for freq in [0, 50_000, 100_000, 400_000, 1_000_000, 2_000_000, 8_000_000] {
+        for freq in [0, 50_000, 100_000, 400_000, 1_000_000, 2_000_000, 6_300_000] {
             let code = encode_scan_freq_hz(freq);
             assert_eq!(decode_scan_freq_hz(code), freq);
         }
+        // 6-bit frequency code (`SCAN_FREQ_CODE_MASK = 0x3F`) saturates at 6.3 MHz.
+        assert_eq!(decode_scan_freq_hz(encode_scan_freq_hz(8_000_000)), 6_300_000);
     }
 
     #[test]
