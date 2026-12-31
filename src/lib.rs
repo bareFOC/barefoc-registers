@@ -25,7 +25,11 @@ pub const REG_FIRMWARE_VERSION: usize = 0x02;
 pub const REG_PROTOCOL_VERSION: usize = 0x03;
 
 // Board Identity & Bootloader Control
-pub const REG_HARDWARE_UID: usize = 0x04;
+// NOTE: `REG_HARDWARE_UID` (12 bytes) moved from `0x04` (which overlapped
+// `REG_NODE_ID` at `0x06` and `REG_CMD_*` at `0x0B..=0x0D`) to extended
+// non-overlapping space at `0x304..0x310` (backed by the `hardware_uid`
+// sidecar array in `ControlTable`).
+pub const REG_HARDWARE_UID: usize = 0x304;
 pub const REG_NODE_ID: usize = 0x06;
 pub const NODE_ID: usize = REG_NODE_ID;
 pub const REG_CMD_REBOOT_BOOTLOADER: usize = 0x0B;
@@ -150,8 +154,23 @@ pub const REG_MOTORx_VOLTAGE_ALIGN: usize = 0x14;
 pub const REG_MOTORx_HOMING_OFFSET: usize = 0x18;
 #[allow(non_upper_case_globals)]
 pub const REG_MOTORx_CURRENT_OFFSET_A: usize = 0x1C;
-#[allow(non_upper_case_globals)]
-pub const REG_MOTORx_CURRENT_OFFSET_B: usize = 0x20;
+// Phase B current offsets live outside the full 32-byte motor slot
+// (`0x00..0x20`) in dedicated extended non-overlapping space (`0x310..0x320`,
+// 4 × f32), backed by the `motor_current_offset_b` sidecar array in `ControlTable`.
+pub const REG_MOTOR_CURRENT_OFFSET_B_BASE: usize = 0x310;
+pub const REG_MOTOR0_CURRENT_OFFSET_B: usize = REG_MOTOR_CURRENT_OFFSET_B_BASE;
+pub const REG_MOTOR1_CURRENT_OFFSET_B: usize = REG_MOTOR_CURRENT_OFFSET_B_BASE + 0x04;
+pub const REG_MOTOR2_CURRENT_OFFSET_B: usize = REG_MOTOR_CURRENT_OFFSET_B_BASE + 0x08;
+pub const REG_MOTOR3_CURRENT_OFFSET_B: usize = REG_MOTOR_CURRENT_OFFSET_B_BASE + 0x0C;
+
+/// Return the extended register offset for motor slot `slot` (`0..4`) phase B current offset.
+#[inline]
+pub const fn reg_motor_current_offset_b(slot: usize) -> Option<usize> {
+    match slot {
+        0..=3 => Some(REG_MOTOR_CURRENT_OFFSET_B_BASE + slot * 4),
+        _ => None,
+    }
+}
 
 // Numerical values for REG_MOTORx_SENSOR_TYPE / REG_SENSORx_TYPE
 pub const SENSOR_TYPE_NONE: u8 = 0;
@@ -739,8 +758,8 @@ pub const REG_HIL_TELEMETRY_END: usize = 0x2C0;
 /// Byte length of the raw HIL diagnostic telemetry block.
 pub const HIL_TELEMETRY_LEN: usize = REG_HIL_TELEMETRY_END - REG_HIL_TELEMETRY_BASE;
 /// Exclusive end of the extended register space (`0x200` table +
-/// extended masks/ADRC/HIL blocks, currently `0x2C0`).
-pub const CONTROL_TABLE_EXTENDED_SIZE: usize = REG_HIL_TELEMETRY_END;
+/// extended masks/ADRC/HIL/aux/non-overlapping sidecar blocks, `0x340`).
+pub const CONTROL_TABLE_EXTENDED_SIZE: usize = 0x340;
 
 /// Numerical value for [`OuterControllerMode::Pid`] in `OuterController{i}Mode`.
 pub const OUTER_CONTROLLER_PID: u8 = 0;
@@ -979,10 +998,13 @@ pub const REG_POS_I_GAIN: usize = 0x110;
 pub const REG_POS_D_GAIN: usize = 0x114;
 pub const REG_VEL_P_GAIN: usize = 0x118;
 pub const REG_VEL_I_GAIN: usize = 0x11C;
-pub const REG_VEL_D_GAIN: usize = 0x11C;
-pub const REG_CURRENT_P_GAIN: usize = 0x11C;
-pub const REG_CURRENT_I_GAIN: usize = 0x11C;
-pub const REG_CURRENT_D_GAIN: usize = 0x11C;
+// Remaining PID gains moved out of `0x11C` into distinct 4-byte aligned
+// non-overlapping extended slots (`0x320..0x330`), backed by sidecar fields
+// in `ControlTable` (routed transparently through `read_f32`/`write_f32`).
+pub const REG_VEL_D_GAIN: usize = 0x320;
+pub const REG_CURRENT_P_GAIN: usize = 0x324;
+pub const REG_CURRENT_I_GAIN: usize = 0x328;
+pub const REG_CURRENT_D_GAIN: usize = 0x32C;
 
 pub const REG_LED: usize = 0x120;
 pub const REG_STATUS_RETURN_LEVEL: usize = 0x121;
@@ -1020,8 +1042,11 @@ pub const REG_PRESENT_TEMP_MOSFET: usize = REG_PRESENT_TEMPERATURE;
 pub const REG_PRESENT_TEMP_MCU: usize = 0x16A;
 /// Motor winding telemetry register (`0x16E`, f32, `NAN` when unequipped).
 pub const REG_PRESENT_TEMP_MOTOR: usize = 0x16E;
-/// Base of the extended joint-angle target slot array (`0x16C`).
-pub const REG_JOINT_TARGET_BASE: usize = 0x16C;
+/// Base of the extended joint-angle target slot array (`0x330..0x340`, 4 × f32).
+/// Moved from `0x16C` (which overlapped `REG_PRESENT_TEMP_MCU`,
+/// `REG_PRESENT_TEMP_MOTOR`, `REG_TEMP_LIMIT_MCU`, `REG_TEMP_LIMIT_MOTOR`,
+/// and `REG_SCAN_SENSOR0`).
+pub const REG_JOINT_TARGET_BASE: usize = 0x330;
 /// Number of joint-angle target slots (one per axis of a 4-axis servo).
 pub const MAX_JOINTS: u8 = 4;
 /// MOSFET thermal limit register; alias of [`REG_TEMPERATURE_LIMIT`] (`0x100`, f32).
@@ -1246,8 +1271,10 @@ pub const fn decode_slot_supported_mask(raw: u16) -> (u16, bool) {
     (raw & !SENSOR_MASK_LOCKED_BIT, (raw & SENSOR_MASK_LOCKED_BIT) == 0)
 }
 
-/// MultiBus calibration register offset.
-pub const REG_CALIB_CMD: usize = 0xB0;
+/// MultiBus calibration command register offset (`0x1D7`, free 1-byte RAM slot
+/// between `REG_MOTOR3_TYPE` at `0x1D6` and `REG_HARDWARE_ERROR_STATUS_EXT` at `0x1D8`).
+/// Moved from `0xB0` (which collided with motor 2's `zero_electric_angle` at `0xAE..0xB2`).
+pub const REG_CALIB_CMD: usize = 0x1D7;
 
 // ---------------------------------------------------------------------------
 // Mailbox & Command Constants
@@ -1790,6 +1817,12 @@ pub mod bus {
     pub const REG_MOTOR0_VOLTAGE_ALIGN: u16 = super::REG_MOTOR0_VOLTAGE_ALIGN as u16;
     pub const REG_MOTOR0_HOMING_OFFSET: u16 = super::REG_MOTOR0_HOMING_OFFSET as u16;
     pub const REG_MOTOR0_CURRENT_OFFSET_A: u16 = super::REG_MOTOR0_CURRENT_OFFSET_A as u16;
+    pub const REG_MOTOR_CURRENT_OFFSET_B_BASE: u16 =
+        super::REG_MOTOR_CURRENT_OFFSET_B_BASE as u16;
+    pub const REG_MOTOR0_CURRENT_OFFSET_B: u16 = super::REG_MOTOR0_CURRENT_OFFSET_B as u16;
+    pub const REG_MOTOR1_CURRENT_OFFSET_B: u16 = super::REG_MOTOR1_CURRENT_OFFSET_B as u16;
+    pub const REG_MOTOR2_CURRENT_OFFSET_B: u16 = super::REG_MOTOR2_CURRENT_OFFSET_B as u16;
+    pub const REG_MOTOR3_CURRENT_OFFSET_B: u16 = super::REG_MOTOR3_CURRENT_OFFSET_B as u16;
 
     pub const REG_SECONDARY_ID: u16 = super::REG_SECONDARY_ID as u16;
     pub const REG_COUPLING_MASK: u16 = super::REG_COUPLING_MASK as u16;
@@ -2027,8 +2060,11 @@ pub mod offsets {
     pub const REG_MOTORx_HOMING_OFFSET: usize = super::REG_MOTORx_HOMING_OFFSET;
     #[allow(non_upper_case_globals)]
     pub const REG_MOTORx_CURRENT_OFFSET_A: usize = super::REG_MOTORx_CURRENT_OFFSET_A;
-    #[allow(non_upper_case_globals)]
-    pub const REG_MOTORx_CURRENT_OFFSET_B: usize = super::REG_MOTORx_CURRENT_OFFSET_B;
+    pub const REG_MOTOR_CURRENT_OFFSET_B_BASE: usize = super::REG_MOTOR_CURRENT_OFFSET_B_BASE;
+    pub const REG_MOTOR0_CURRENT_OFFSET_B: usize = super::REG_MOTOR0_CURRENT_OFFSET_B;
+    pub const REG_MOTOR1_CURRENT_OFFSET_B: usize = super::REG_MOTOR1_CURRENT_OFFSET_B;
+    pub const REG_MOTOR2_CURRENT_OFFSET_B: usize = super::REG_MOTOR2_CURRENT_OFFSET_B;
+    pub const REG_MOTOR3_CURRENT_OFFSET_B: usize = super::REG_MOTOR3_CURRENT_OFFSET_B;
     pub const REG_SECONDARY_ID: usize = super::REG_SECONDARY_ID;
     pub const REG_COUPLING_MASK: usize = super::REG_COUPLING_MASK;
     pub const REG_HOMING_OFFSET: usize = super::REG_HOMING_OFFSET;
@@ -2427,9 +2463,9 @@ mod tests {
         assert_eq!(REG_OUTER_CONTROLLER0_MODE, 0x264);
         assert_eq!(REG_ADRC_JOINT0_BASE, 0x268);
         assert_eq!(CONTROL_TABLE_ADRC_END, 0x2A8);
-        // Extended size grew past the ADRC end with the HIL telemetry
-        // block (automated-hil-test-harness); ADRC offsets unchanged.
-        assert_eq!(CONTROL_TABLE_EXTENDED_SIZE, 0x2C0);
+        // Extended size grew past the ADRC/HIL/aux blocks to house relocated
+        // non-overlapping registers (0x304..0x340); ADRC offsets unchanged.
+        assert_eq!(CONTROL_TABLE_EXTENDED_SIZE, 0x340);
         assert!(REG_OUTER_CONTROLLER0_MODE > REG_DRIVER3_HALF_BRIDGE_COUNT);
 
         // (start, exclusive_end) of every extended allocation.
@@ -2502,7 +2538,7 @@ mod tests {
         assert_eq!(REG_PHASE_CURRENT_C, 0x2BC);
         assert_eq!(REG_HIL_TELEMETRY_END, 0x2C0);
         assert_eq!(HIL_TELEMETRY_LEN, 0x18);
-        assert_eq!(CONTROL_TABLE_EXTENDED_SIZE, REG_HIL_TELEMETRY_END);
+        assert!(CONTROL_TABLE_EXTENDED_SIZE >= REG_HIL_TELEMETRY_END);
         assert_eq!(REG_HIL_TELEMETRY_BASE, CONTROL_TABLE_ADRC_END);
         // ADRC joint-3 limit ends where the HIL block begins.
         assert_eq!(reg_adrc_limit(3).unwrap() + 4, REG_SAMPLE_TIMESTAMP_US);
