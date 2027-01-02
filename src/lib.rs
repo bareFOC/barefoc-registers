@@ -67,6 +67,22 @@ pub const REG_SENSOR2_ANGLE_PLANE: usize = 0x2E;
 pub const REG_SENSOR3_ANGLE_PLANE: usize = 0x2F;
 pub const REG_JOINT1_ADDR: usize = 0x30;
 pub const REG_JOINT1_NAME: usize = 0x31;
+/// Per-slot TMAG5273 magnetic measurement range (`u8`: bit0 `Z_RANGE`, bit1 `XY_RANGE`;
+/// `0` = Low high-sensitivity, `1` = High wide-range; default `0x03`), EEPROM `0x34..=0x37`.
+pub const REG_SENSOR0_MAG_RANGE: usize = 0x34;
+pub const REG_SENSOR1_MAG_RANGE: usize = 0x35;
+pub const REG_SENSOR2_MAG_RANGE: usize = 0x36;
+pub const REG_SENSOR3_MAG_RANGE: usize = 0x37;
+/// Per-slot motor disable mode (`u8`: `0` = Coast / Hi-Z, `1` = Brake / slow-decay short-brake),
+/// EEPROM `0x38..=0x3B`. Default `0` (Coast).
+pub const REG_MOTOR0_DISABLE_MODE: usize = 0x38;
+pub const REG_MOTOR1_DISABLE_MODE: usize = 0x39;
+pub const REG_MOTOR2_DISABLE_MODE: usize = 0x3A;
+pub const REG_MOTOR3_DISABLE_MODE: usize = 0x3B;
+/// Motor disable mode value: high-impedance coast (freewheeling).
+pub const DISABLE_MODE_COAST: u8 = 0;
+/// Motor disable mode value: slow-decay low-side short-brake.
+pub const DISABLE_MODE_BRAKE: u8 = 1;
 pub const REG_JOINT2_ADDR: usize = 0x40;
 pub const REG_JOINT2_NAME: usize = 0x41;
 /// Per-slot runtime sensor bus address (7-bit I2C address or SPI CS index), EEPROM `0x44..0x47`.
@@ -968,6 +984,28 @@ pub const fn reg_sensor_angle_plane(slot: usize) -> Option<usize> {
     }
 }
 
+/// Return the EEPROM byte offset for sensor slot `slot` (`0..4`) `SensorMagRange`.
+pub const fn reg_sensor_mag_range(slot: usize) -> Option<usize> {
+    match slot {
+        0 => Some(REG_SENSOR0_MAG_RANGE),
+        1 => Some(REG_SENSOR1_MAG_RANGE),
+        2 => Some(REG_SENSOR2_MAG_RANGE),
+        3 => Some(REG_SENSOR3_MAG_RANGE),
+        _ => None,
+    }
+}
+
+/// Return the EEPROM byte offset for motor slot `slot` (`0..4`) `DisableMode`.
+pub const fn reg_motor_disable_mode(slot: usize) -> Option<usize> {
+    match slot {
+        0 => Some(REG_MOTOR0_DISABLE_MODE),
+        1 => Some(REG_MOTOR1_DISABLE_MODE),
+        2 => Some(REG_MOTOR2_DISABLE_MODE),
+        3 => Some(REG_MOTOR3_DISABLE_MODE),
+        _ => None,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Volatile RAM area (`0xE0..0x17F`)
 // ---------------------------------------------------------------------------
@@ -1783,6 +1821,10 @@ pub mod bus {
     pub const REG_SENSOR1_ANGLE_PLANE: u16 = super::REG_SENSOR1_ANGLE_PLANE as u16;
     pub const REG_SENSOR2_ANGLE_PLANE: u16 = super::REG_SENSOR2_ANGLE_PLANE as u16;
     pub const REG_SENSOR3_ANGLE_PLANE: u16 = super::REG_SENSOR3_ANGLE_PLANE as u16;
+    pub const REG_SENSOR0_MAG_RANGE: u16 = super::REG_SENSOR0_MAG_RANGE as u16;
+    pub const REG_SENSOR1_MAG_RANGE: u16 = super::REG_SENSOR1_MAG_RANGE as u16;
+    pub const REG_SENSOR2_MAG_RANGE: u16 = super::REG_SENSOR2_MAG_RANGE as u16;
+    pub const REG_SENSOR3_MAG_RANGE: u16 = super::REG_SENSOR3_MAG_RANGE as u16;
     pub const REG_SENSOR0_TYPE: u16 = super::REG_SENSOR0_TYPE as u16;
     pub const REG_SENSOR1_TYPE: u16 = super::REG_SENSOR1_TYPE as u16;
     pub const REG_SENSOR2_TYPE: u16 = super::REG_SENSOR2_TYPE as u16;
@@ -2009,6 +2051,10 @@ pub mod offsets {
     pub const REG_SENSOR1_ANGLE_PLANE: usize = super::REG_SENSOR1_ANGLE_PLANE;
     pub const REG_SENSOR2_ANGLE_PLANE: usize = super::REG_SENSOR2_ANGLE_PLANE;
     pub const REG_SENSOR3_ANGLE_PLANE: usize = super::REG_SENSOR3_ANGLE_PLANE;
+    pub const REG_SENSOR0_MAG_RANGE: usize = super::REG_SENSOR0_MAG_RANGE;
+    pub const REG_SENSOR1_MAG_RANGE: usize = super::REG_SENSOR1_MAG_RANGE;
+    pub const REG_SENSOR2_MAG_RANGE: usize = super::REG_SENSOR2_MAG_RANGE;
+    pub const REG_SENSOR3_MAG_RANGE: usize = super::REG_SENSOR3_MAG_RANGE;
     pub const REG_SENSOR0_TYPE: usize = super::REG_SENSOR0_TYPE;
     pub const REG_SENSOR1_TYPE: usize = super::REG_SENSOR1_TYPE;
     pub const REG_SENSOR2_TYPE: usize = super::REG_SENSOR2_TYPE;
@@ -2263,13 +2309,21 @@ mod tests {
             let ty = reg_sensor_type(slot).unwrap();
             let addr = reg_sensor_bus_addr(slot).unwrap();
             let plane = reg_sensor_angle_plane(slot).unwrap();
+            let range = reg_sensor_mag_range(slot).unwrap();
+            let dis = reg_motor_disable_mode(slot).unwrap();
             assert!(ty < EEPROM_AREA_SIZE);
             assert!(addr < EEPROM_AREA_SIZE);
             assert!(plane < EEPROM_AREA_SIZE);
+            assert!(range < EEPROM_AREA_SIZE);
+            assert!(dis < EEPROM_AREA_SIZE);
         }
         assert_eq!(reg_sensor_type(4), None);
         assert_eq!(reg_sensor_bus_addr(4), None);
         assert_eq!(reg_sensor_angle_plane(4), None);
+        assert_eq!(reg_sensor_mag_range(4), None);
+        assert_eq!(reg_motor_disable_mode(4), None);
+        assert_eq!(DISABLE_MODE_COAST, 0);
+        assert_eq!(DISABLE_MODE_BRAKE, 1);
     }
 
     #[test]
